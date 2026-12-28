@@ -746,8 +746,8 @@ def analiza_karna(
 
     Nieobsługiwane (zgłaszane jawnie):
     - przepisy szczególne przewidujące inne terminy przedawnienia
-    - wydłużenie karalności w trybie art. 102 wobec braku daty wszczęcia
-      postępowania przeciwko osobie
+    - ocena przedłużenia na podstawie art. 102 bez daty wszczęcia postępowania;
+      bez tej daty wynik pokazuje termin podstawowy
 
     Uwaga: data_umor_k ma charakter wyłącznie ewidencyjny (nie zmienia terminu
     karalności) – skutek umorzenia zależy od podstawy prawnej i wymaga oceny
@@ -831,9 +831,8 @@ def analiza_karna(
             )
     else:
         wynik.ostrzezenia.append(
-            "Brak daty wszczęcia postępowania przeciwko osobie – nie można ustalić, "
-            "czy zachodzi przedłużenie karalności o 10 lat (art. 102 k.k.). "
-            "Podaj datę wszczęcia, aby uzyskać pełny wynik."
+            "Pokazano termin podstawowy. Jeżeli postępowanie zostało wszczęte, "
+            "podaj datę wszczęcia, aby sprawdzić, czy termin się wydłuża (art. 102 § 1 k.k.)."
         )
 
     if data_umor_k:

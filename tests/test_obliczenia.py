@@ -352,7 +352,7 @@ def test_karna_podstawowa_trwa():
     w = wynik.wyniki[0]
     assert w.status == "TRWA"
     assert w.termin == date(2030, 1, 1)
-    assert any("Brak daty wszczęcia" in o for o in w.ostrzezenia)
+    assert any("Pokazano termin podstawowy" in o for o in w.ostrzezenia)
 
 
 def test_karna_wszczenie_przed_uplywem_przedluza_o_10_lat():
@@ -502,8 +502,8 @@ def test_wykonanie_kary_brak_wyroku():
     assert len(wynik.bledy) == 0
 
 
-def test_karna_brak_wszczecia_ostrzezenie():
-    """Brak daty wszczęcia -> ostrzeżenie o niepełnym wyniku."""
+def test_karna_brak_dat_wszczecia_wyswietla_informacje_o_terminie_podstawowym():
+    """Datę wszczęcia podaje się tylko wtedy, gdy postępowanie wszczęto."""
     wynik = analiza_karna(
         data_czynu=date(2020, 1, 1),
         lata_karne=10,
@@ -512,7 +512,7 @@ def test_karna_brak_wszczecia_ostrzezenie():
         data_oceny=date(2025, 1, 1)
     )
     w = wynik.wyniki[0]
-    assert any("Brak daty wszczęcia" in o for o in w.ostrzezenia)
+    assert any("Pokazano termin podstawowy" in o for o in w.ostrzezenia)
 
 
 # ─────────────────────────────────────────────

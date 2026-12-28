@@ -100,7 +100,8 @@ niepewne terminy jako pewne:
 
 - Przepisy szczególne przewidujące odrębne terminy przedawnienia.
 - art. 442¹ § 3 i § 4 k.c. (szkoda na osobie; małoletni) — poza zakresem aplikacji.
-- Przedłużenie karalności, gdy nie podano daty wszczęcia postępowania przeciwko osobie.
+- Bez daty wszczęcia postępowania kalkulator pokazuje podstawowy termin
+  karalności, bez oceny przedłużenia z art. 102 § 1 k.k.
 - Karalność przy oskarżeniu prywatnym bez daty dowiedzenia się o osobie sprawcy
   (status „dane niewystarczające”).
 - Zatarcie: przeszkody z art. 107 § 6 k.k. (środek karny/przepadek/środek kompensacyjny)
