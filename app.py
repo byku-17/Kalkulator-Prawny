@@ -14,6 +14,15 @@ from obliczenia import (
     analiza_zatarcia,
 )
 from walidacja import waliduj_dane
+from ai_weryfikacja import (
+    DEFAULT_MODEL,
+    MAX_WERYFIKACJI_NA_SESJE,
+    BladWeryfikacjiAI,
+    hash_payload,
+    serializuj_analize,
+    weryfikuj_przez_ai,
+    zbuduj_payload_ai,
+)
 
 # Ustawienia strony
 st.set_page_config(page_title="Analiza prawna i windykacyjna", layout="wide")
@@ -320,6 +329,159 @@ def _karta_zatarcia(wynik: WynikAnalizyZatarcia) -> None:
             st.caption(f"ℹ️ {o}")
 
 
+def _iso(d: date | None) -> str | None:
+    return d.isoformat() if isinstance(d, date) else None
+
+
+def _pokaz_ai_wynik(rezultat: dict) -> None:
+    wynik = rezultat.get("wynik", {})
+    ocena = wynik.get("ocena")
+    podsumowanie = wynik.get("podsumowanie", "")
+    if ocena == "zgodny":
+        st.success(f"✅ **AI — zgodny:** {podsumowanie}")
+    elif ocena == "rozbieznosc":
+        st.error(f"❌ **AI — rozbieżność:** {podsumowanie}")
+    elif ocena == "brak_danych":
+        st.info(f"❓ **AI — brak danych:** {podsumowanie}")
+    elif ocena == "do_weryfikacji":
+        st.warning(f"⚠️ **AI — do weryfikacji:** {podsumowanie}")
+    else:
+        st.info(f"ℹ️ **AI — brak ustrukturyzowanej oceny:** {podsumowanie}")
+
+    if wynik.get("rozbieznosci"):
+        st.markdown("**Rozbieżności wskazane przez AI:**")
+        for pozycja in wynik["rozbieznosci"]:
+            st.markdown(f"- {pozycja}")
+    if wynik.get("braki_i_ryzyka"):
+        st.markdown("**Braki i ryzyka:**")
+        for pozycja in wynik["braki_i_ryzyka"]:
+            st.markdown(f"- {pozycja}")
+    if wynik.get("wnioski"):
+        st.markdown("**Wnioski kontrolne:**")
+        for pozycja in wynik["wnioski"]:
+            st.markdown(f"- {pozycja}")
+
+    usage = rezultat.get("usage") or {}
+    szczegoly = f"Model: `{rezultat.get('model', '-')}`"
+    if usage.get("total_tokens"):
+        szczegoly += f" • tokeny: {usage['total_tokens']}"
+    st.caption(
+        f"{szczegoly} • AI może się mylić — wynik ma charakter pomocniczy i nie stanowi porady prawnej."
+    )
+
+
+def _sekcja_ai(dane_wyniku: dict, sekcje: list[dict]) -> None:
+    st.divider()
+    with st.container(border=True):
+        st.markdown("#### 🤖 Weryfikacja AI")
+        st.caption(
+            "Opcjonalna kontrola jakości wyniku algorytmu przez model AI (OpenRouter). "
+            "Uruchamiana na żądanie; nie zmienia wyniku kalkulatora."
+        )
+        api_key = st.secrets.get("OPENROUTER_API_KEY")
+        if not api_key:
+            st.info(
+                "Weryfikacja AI jest niedostępna — brak skonfigurowanego klucza "
+                "`OPENROUTER_API_KEY` w sekretach."
+            )
+            return
+
+        model = st.secrets.get("OPENROUTER_MODEL", DEFAULT_MODEL) or DEFAULT_MODEL
+        payload = zbuduj_payload_ai(
+            dane_wyniku["dane_wejsciowe"], sekcje, dane_wyniku["data_oceny"]
+        )
+        klucz = hash_payload(payload)
+        cache_ai = st.session_state.setdefault("ai_cache", {})
+
+        if klucz in cache_ai:
+            _pokaz_ai_wynik(cache_ai[klucz])
+            st.caption("Wynik z pamięci sesji — ponowne sprawdzenie tych samych danych nie generuje kosztu.")
+            return
+
+        uzycia = int(st.session_state.get("ai_uzycia", 0))
+        st.caption(
+            f"Model: `{model}` • limit: {MAX_WERYFIKACJI_NA_SESJE} weryfikacje na sesję."
+        )
+        if uzycia >= MAX_WERYFIKACJI_NA_SESJE:
+            st.warning("Wykorzystano limit weryfikacji AI w tej sesji.")
+            return
+
+        if st.button("Zweryfikuj wynik przez AI", key="btn_ai_weryfikuj"):
+            with st.spinner("AI weryfikuje wynik…"):
+                try:
+                    rezultat = weryfikuj_przez_ai(payload, api_key, model=model)
+                except BladWeryfikacjiAI as exc:
+                    st.error(f"Nie udało się zweryfikować przez AI: {exc}")
+                else:
+                    st.session_state["ai_uzycia"] = uzycia + 1
+                    cache_ai[klucz] = rezultat
+                    _pokaz_ai_wynik(rezultat)
+
+
+def _wyswietl_wynik(dane_wyniku: dict) -> None:
+    wynik_cywilny = dane_wyniku["wynik_cywilny"]
+    wyniki_karne = dane_wyniku["wyniki_karne"]
+    wynik_wykonania = dane_wyniku["wynik_wykonania"]
+    wynik_zatarcia = dane_wyniku["wynik_zatarcia"]
+
+    st.subheader("Wynik analizy")
+    sekcje_ai: list[dict] = []
+
+    # --- Cywilnie: roszczenie / tytuł wykonawczy ---
+    if wynik_cywilny and wynik_cywilny.wyniki:
+        st.markdown("#### Roszczenie / tytuł wykonawczy")
+        _karta_cywilna(wynik_cywilny)
+        sekcje_ai.append(serializuj_analize("Roszczenie / tytuł wykonawczy", wynik_cywilny))
+    elif wynik_cywilny:
+        for o in wynik_cywilny.ostrzezenia:
+            st.info(o)
+        if not (dane_wyniku["etap_cywilny"] or dane_wyniku["etap_egzekucja"]):
+            st.info("ℹ️ Brak danych do analizy cywilnej — uzupełnij datę wymagalności (klient) lub datę zdarzenia i dowiedzenia (deficyt).")
+    else:
+        if not (
+            dane_wyniku["etap_cywilny"]
+            or dane_wyniku["etap_egzekucja"]
+            or dane_wyniku["etap_karny"]
+            or dane_wyniku["etap_zatarcie"]
+        ):
+            st.info("ℹ️ Nie wybrano żadnego etapu do analizy. Zaznacz co już się stało, aby uzyskać wynik.")
+
+    # --- Karne: karalność (per czyn) ---
+    if wyniki_karne:
+        st.markdown("#### Karalność (możliwość ścigania)")
+        terminy = []
+        for kwal, wk in wyniki_karne:
+            st.markdown(f"**{kwal}**")
+            _karta_karna(wk)
+            sekcje_ai.append(serializuj_analize(f"Karalność: {kwal}", wk))
+            if wk.wyniki:
+                terminy.append(wk.wyniki[0].termin)
+        if len(terminy) > 1:
+            st.info(f"➡️ Najdłuższy termin karalności: **{max(terminy).strftime('%d.%m.%Y')}**.")
+
+    # --- Wykonanie kary (tytuł wykonawczy karny) ---
+    if wynik_wykonania is not None:
+        st.markdown("#### Wykonanie kary (tytuł wykonawczy karny)")
+        _karta_wykonania(wynik_wykonania)
+        if wynik_wykonania.wyniki:
+            sekcje_ai.append(
+                serializuj_analize("Wykonanie kary (tytuł wykonawczy karny)", wynik_wykonania)
+            )
+
+    # --- Zatarcie ---
+    if wynik_zatarcia is not None:
+        st.markdown("#### Zatarcie skazania")
+        _karta_zatarcia(wynik_zatarcia)
+        if wynik_zatarcia.wyniki:
+            sekcje_ai.append(serializuj_analize("Zatarcie skazania", wynik_zatarcia))
+
+    # Podsumowanie ogólne
+    if not sekcje_ai:
+        st.warning("⚠️ Brak wyników do wyświetlenia — uzupełnij wymagane dane w sekcji powyżej.")
+    else:
+        _sekcja_ai(dane_wyniku, sekcje_ai)
+
+
 if st.button("Sprawdź sprawę", type="primary", key="btn_sprawdz"):
     czy_delikt = not jest_klient
     bledy, ostrzezenia = waliduj_dane(
@@ -329,17 +491,13 @@ if st.button("Sprawdź sprawę", type="primary", key="btn_sprawdz"):
         czy_delikt,
     )
     if bledy:
+        st.session_state.pop("wynik_analizy", None)
         st.error("❌ **Nie można sprawdzić:** " + "; ".join(bledy))
         st.stop()
     for ost in ostrzezenia:
         st.warning(ost)
 
     data_oceny = date.today()
-    st.subheader("Wynik analizy")
-
-    # Status ogólny
-    status_ok = False
-    komunikaty = []
 
     # --- Cywilnie: roszczenie / tytuł wykonawczy ---
     wynik_cywilny: WynikAnalizyCywilnej | None = None
@@ -358,42 +516,24 @@ if st.button("Sprawdź sprawę", type="primary", key="btn_sprawdz"):
                 wpłaty, data_wyroku_cywilnego, data_wszcz_egzekucji, data_umor_egzekucji,
                 data_oceny, data_klauzuli=data_klauzuli,
             )
-    if wynik_cywilny and wynik_cywilny.wyniki:
-        st.markdown("#### Roszczenie / tytuł wykonawczy")
-        _karta_cywilna(wynik_cywilny)
-        status_ok = True
-    elif wynik_cywilny:
-        for o in wynik_cywilny.ostrzezenia:
-            st.info(o)
-        if not (etap_cywilny or etap_egzekucja):
-            st.info("ℹ️ Brak danych do analizy cywilnej — uzupełnij datę wymagalności (klient) lub datę zdarzenia i dowiedzenia (deficyt).")
-    else:
-        if not (etap_cywilny or etap_egzekucja or etap_karny or etap_zatarcie):
-            st.info("ℹ️ Nie wybrano żadnego etapu do analizy. Zaznacz co już się stało, aby uzyskać wynik.")
 
     # --- Karne: karalność (per czyn) ---
+    wyniki_karne: list[tuple[str, WynikAnalizyKarne]] = []
     if etap_karny and data_czynu is not None and kwalifikacje:
-        st.markdown("#### Karalność (możliwość ścigania)")
-        wyniki_karne = []
         for kwal in kwalifikacje:
-            wk = analiza_karna(data_czynu, OPCJE_KK[kwal], wszczecie_k, umorzenie_k, data_oceny)
-            wyniki_karne.append(wk)
-            st.markdown(f"**{kwal}**")
-            _karta_karna(wk)
-            wyniki_karne.append(wk)
-        terminy = [wk.wyniki[0].termin for wk in wyniki_karne if wk.wyniki]
-        if len(terminy) > 1:
-            st.info(f"➡️ Najdłuższy termin karalności: **{max(terminy).strftime('%d.%m.%Y')}**.")
+            wyniki_karne.append(
+                (kwal, analiza_karna(data_czynu, OPCJE_KK[kwal], wszczecie_k, umorzenie_k, data_oceny))
+            )
 
     # --- Wykonanie kary (tytuł wykonawczy karny) ---
+    wynik_wykonania = None
     if wyrok_k is not None and wybor_wykonania is not None:
         wynik_wykonania = analiza_wykonania_kary(
             wyrok_k, OPCJE_WYKONANIA[wybor_wykonania], data_oceny, wybor_wykonania,
         )
-        st.markdown("#### Wykonanie kary (tytuł wykonawczy karny)")
-        _karta_wykonania(wynik_wykonania)
 
     # --- Zatarcie ---
+    wynik_zatarcia = None
     if etap_zatarcie and wyrok_k is not None and wybor_zatarcia is not None:
         opcja_zat = OPCJE_ZATARCIA[wybor_zatarcia]
         wynik_zatarcia = analiza_zatarcia(
@@ -402,12 +542,51 @@ if st.button("Sprawdź sprawę", type="primary", key="btn_sprawdz"):
             opcja_zat["wyjatek"], wybor_zatarcia,
             opcja_zat["auto_podstawa"], opcja_zat["wyjatek_podstawa"],
         )
-        st.markdown("#### Zatarcie skazania")
-        _karta_zatarcia(wynik_zatarcia)
 
-    # Podsumowanie ogólne
-    if not any([wynik_cywilny and wynik_cywilny.wyniki,
-                'wyniki_karne' in locals() and wyniki_karne,
-                'wynik_wykonania' in locals() and wynik_wykonania.wyniki,
-                'wynik_zatarcia' in locals() and wynik_zatarcia.wyniki]):
-        st.warning("⚠️ Brak wyników do wyświetlenia — uzupełnij wymagane dane w sekcji powyżej.")
+    dane_wejsciowe = {
+        "typ_sprawy": typ_sprawy,
+        "etapy": {
+            "brak_postepowania": etap_brak,
+            "wyrok_lub_nakaz_cywilny": etap_cywilny,
+            "egzekucja_komornicza": etap_egzekucja,
+            "postepowanie_karne": etap_karny,
+            "zatarcie_skazania": etap_zatarcie,
+        },
+        "data_zawarcia_umowy": _iso(data_zawarcia_umowy),
+        "data_wymagalnosci": _iso(data_wymagalnosci),
+        "data_zdarzenia": _iso(data_zdarzenia),
+        "data_dowiedzenia": _iso(data_dowiedzenia),
+        "czy_przestepstwo": czy_przestepstwo if not jest_klient else None,
+        "czy_umyslne": czy_umyslne if jest_pracownik else None,
+        "wplaty_uznania_dlugu": [d.isoformat() for d in wpłaty],
+        "data_wyroku_cywilnego": _iso(data_wyroku_cywilnego),
+        "data_klauzuli_wykonalnosci": _iso(data_klauzuli),
+        "data_wszczecia_egzekucji": _iso(data_wszcz_egzekucji),
+        "data_umorzenia_egzekucji": _iso(data_umor_egzekucji),
+        "data_czynu": _iso(data_czynu),
+        "kwalifikacje": list(kwalifikacje),
+        "data_wszczecia_postepowania_karnego": _iso(wszczecie_k),
+        "data_umorzenia_postepowania_karnego": _iso(umorzenie_k),
+        "data_wyroku_karnego": _iso(wyrok_k),
+        "rodzaj_kary_wykonanie": wybor_wykonania,
+        "data_wykonania_kary": _iso(data_wykonania_kary),
+        "kara_dla_zatarcia": wybor_zatarcia,
+        "ostrzezenia_walidacji": ostrzezenia,
+    }
+
+    st.session_state["wynik_analizy"] = {
+        "data_oceny": data_oceny,
+        "etap_cywilny": etap_cywilny,
+        "etap_egzekucja": etap_egzekucja,
+        "etap_karny": etap_karny,
+        "etap_zatarcie": etap_zatarcie,
+        "wynik_cywilny": wynik_cywilny,
+        "wyniki_karne": wyniki_karne,
+        "wynik_wykonania": wynik_wykonania,
+        "wynik_zatarcia": wynik_zatarcia,
+        "dane_wejsciowe": dane_wejsciowe,
+    }
+
+dane_wyniku = st.session_state.get("wynik_analizy")
+if dane_wyniku:
+    _wyswietl_wynik(dane_wyniku)

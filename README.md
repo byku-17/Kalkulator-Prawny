@@ -6,6 +6,8 @@ kredytowych, tytuły wykonawcze cywilne (art. 125 k.c.) i karne (art. 103 k.k.),
 deficyty (pracownik / osoba trzecia), karalność czynów oraz zatarcie skazania.
 Aplikacja webowa (Streamlit), logika oddzielona od interfejsu i pokryta testami.
 
+**Wersja online:** https://kalkulator-prawny.streamlit.app/
+
 > ⚠️ **Zastrzeżenie prawne:** Narzędzie ma charakter wyłącznie pomocniczy i
 > informacyjny. Wyniki **nie stanowią wiążącej porady prawnej** i nie mogą być
 > podstawą samodzielnych decyzji. Zakres zastosowania i ograniczenia opisano poniżej.
@@ -47,6 +49,9 @@ Pola pokazują się tylko dla wybranych etapów, a wynik to **karta decyzyjna**
   (art. 101/102 k.k.).
 - **Zatarcie skazania** – art. 107 k.k.
 - **Walidacja danych** i **ochrona hasłem** dostępu.
+- **Weryfikacja AI (opcjonalna, na żądanie)** – niezależna kontrola jakości wyniku przez model
+  AI z OpenRouter (ocena zgodności, rozbieżności, braki i ryzyka). Nie zmienia wyniku algorytmu
+  i nie stanowi porady prawnej.
 
 ---
 
@@ -100,6 +105,9 @@ niepewne terminy jako pewne:
   z art. 442¹ k.c. — aplikacja jej nie stosuje, co wymaga weryfikacji prawnej.
 - Zatarcie, gdy nie podano daty wykonania / darowania kary (status „dane niewystarczające”).
 - Złożone stany faktyczne (czyny ciągłe, skutkowe, wielodniowe) wymagają oceny indywidualnej.
+- Weryfikacja AI to wyłącznie pomocnicza kontrola jakości — model może się mylić, nie jest
+  źródłem prawa i nie zastępuje prawnika. Bez skonfigurowanego klucza `OPENROUTER_API_KEY`
+  sekcja AI nie wykonuje żadnych połączeń.
 
 Reguły dot. odpowiedzialności pracowniczej oraz części karnej mają charakter
 orientacyjny i **wymagają przeglądu prawnego**.
@@ -114,7 +122,7 @@ orientacyjny i **wymagają przeglądu prawnego**.
 ## Wymagania
 
 - Python 3.11 lub 3.12
-- Zależności runtime: `streamlit`, `python-dateutil` (wersje w `requirements.txt`)
+- Zależności runtime: `streamlit`, `python-dateutil`, `requests` (wersje w `requirements.txt`)
 - Zależności deweloperskie: `pytest`, `ruff` (`requirements-dev.txt`)
 
 ---
@@ -144,7 +152,8 @@ echo 'HASLO_DO_APLIKACJI = "twoje_haslo"' > .streamlit/secrets.toml
 streamlit run app.py
 ```
 
-Aplikacja dostępna pod `http://localhost:8501`.
+Aplikacja dostępna lokalnie pod `http://localhost:8501`.
+Wersja online (Streamlit Cloud): https://kalkulator-prawny.streamlit.app/
 
 ---
 
@@ -154,10 +163,33 @@ Plik `.streamlit/secrets.toml` (**nie commitować – wpisany w `.gitignore`**):
 
 ```toml
 HASLO_DO_APLIKACJI = "silne_haslo_dostepu"
+
+# Opcjonalnie — weryfikacja AI (OpenRouter)
+OPENROUTER_API_KEY = "sk-or-v1-..."
+# OPENROUTER_MODEL = "deepseek/deepseek-v4.1-flash"  # opcjonalne nadpisanie modelu
 ```
 
 Dla wdrożenia na Streamlit Cloud sekret ustawia się w panelu aplikacji
 (**Settings → Secrets**).
+
+### Weryfikacja AI (OpenRouter)
+
+- Sekcja **„🤖 Weryfikacja AI”** pojawia się pod wynikiem i działa **na żądanie**
+  (przycisk „Zweryfikuj wynik przez AI”).
+- Wysyłane są wyłącznie dane ustrukturyzowane: daty, zaznaczone etapy, kwalifikacje
+  i wynik algorytmu (statusy, terminy, podstawy prawne, założenia, ostrzeżenia) —
+  bez danych osobowych.
+- **Koszt i limity:**
+  - w panelu OpenRouter (klucze API) ustaw twardy limit miesięczny **1 USD** na kluczu,
+  - w aplikacji: maks. **3 weryfikacje na sesję** (`MAX_WERYFIKACJI_NA_SESJE`),
+  - odpowiedź modelu jest ograniczona do `max_tokens = 900`,
+  - wynik dla tych samych danych jest cache'owany w sesji (ponowne sprawdzenie nie generuje kosztu),
+  - domyślny model: `deepseek/deepseek-v4.1-flash` (tani model z rozumowaniem; ok. 0,0003–0,001 USD
+    za typową weryfikację). Można go zmienić sekretem `OPENROUTER_MODEL`.
+- **Zachowanie przy braku klucza:** sekcja pokazuje komunikat o braku `OPENROUTER_API_KEY`
+  i nie wysyła żadnych zapytań.
+- **Zastrzeżenie:** AI może się mylić — jej odpowiedź jest pomocnicza, nie zmienia wyniku
+  kalkulatora i nie stanowi porady prawnej.
 
 ---
 
@@ -180,7 +212,8 @@ Zakres testów:
 | `tests/test_validacja.py` | walidacja danych wejściowych | 22 |
 | `tests/test_podstawy.py` | spójność podstaw prawnych (stałe) | 5 |
 | `tests/test_app_smoke.py` | dymny test interfejsu (AppTest) | 4 |
-| **Razem** | | **97** |
+| `tests/test_ai_weryfikacja.py` | moduł weryfikacji AI (mock OpenRouter) | 11 |
+| **Razem** | | **108** |
 
 Lint kodu (Ruff):
 
@@ -196,6 +229,7 @@ ruff check .
 ├── app.py                          # Interfejs Streamlit (UI)
 ├── obliczenia.py                   # Logika obliczeniowa (bez zależności od UI)
 ├── walidacja.py                    # Walidacja danych wejściowych
+├── ai_weryfikacja.py               # Weryfikacja wyniku przez AI (OpenRouter)
 ├── requirements.txt                # Zależności runtime (przypięte wersje)
 ├── requirements-dev.txt            # Zależności deweloperskie (pytest, ruff)
 ├── pytest.ini                      # Konfiguracja pytest
@@ -211,15 +245,18 @@ ruff check .
     ├── test_deliktowa.py
     ├── test_validacja.py
     ├── test_podstawy.py
+    ├── test_ai_weryfikacja.py
     └── test_app_smoke.py
 ```
 
-Architektura rozdziela trzy warstwy:
+Architektura rozdziela cztery warstwy:
 
 1. **`obliczenia.py`** – czysta logika, `date_oceny` przekazywana jako parametr
    (testowalna bez Streamlit).
 2. **`walidacja.py`** – sprawdzanie spójności danych.
 3. **`app.py`** – wyłącznie interfejs i prezentacja.
+4. **`ai_weryfikacja.py`** – opcjonalna weryfikacja AI (serializacja, prompt,
+   klient OpenRouter, parsowanie odpowiedzi) — niezależna od UI i algorytmu.
 
 ---
 
@@ -259,6 +296,7 @@ Architektura rozdziela trzy warstwy:
 | 23 | Multi-select kwalifikacji czynów (sprawy wielowątkowe) | `8dcc1af` |
 | 24 | Data klauzuli wykonalności jako start art. 125 k.c. | `20b75be` |
 | 25 | Porządki: usunięcie art. 442¹ § 3 (poza zakresem) + README | `—` |
+| 27 | Weryfikacja AI wyniku (OpenRouter, na żądanie, limity + cache) | `—` |
 
 > Rejestr zweryfikowanych przepisów: [`docs/przepisy.md`](docs/przepisy.md).
 

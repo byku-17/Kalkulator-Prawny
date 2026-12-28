@@ -68,3 +68,14 @@ def test_analiza_karna_poprawne_dane(app_klient):
     assert not at.exception
     # Sprawdź, że jakiś wynik się pojawił (niekoniecznie konkretny tekst)
     assert len(at.success) > 0 or len(at.info) > 0 or len(at.warning) > 0
+
+
+def test_sekcja_ai_niedostepna_bez_klucza(app_klient):
+    at = app_klient
+    at.radio(key="typ_sprawy").set_value("Klient – umowa pożyczki").run()
+    for klucz in ("etap_cywilny", "etap_egzekucja", "etap_karny", "etap_zatarcie"):
+        at.checkbox(key=klucz).set_value(False).run()
+    at.date_input(key="data_wymagalnosci").set_value(date(2023, 1, 1)).run()
+    at.button(key="btn_sprawdz").click().run()
+    assert not at.exception
+    assert any("Weryfikacja AI jest niedostępna" in m.value for m in at.info)
