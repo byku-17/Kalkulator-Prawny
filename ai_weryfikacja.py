@@ -28,8 +28,8 @@ OPENROUTER_HTTP_REFERER = "https://kalkulator-prawny.streamlit.app/"
 # Można nadpisać sekretem OPENROUTER_MODEL.
 DEFAULT_MODEL = "deepseek/deepseek-v4.1-flash"
 
-MAX_TOKENS = 1600
-REASONING_EFFORT = "low"
+MAX_TOKENS = 2500
+REASONING_EFFORT = "none"
 REQUEST_TIMEOUT = 60
 MAX_WERYFIKACJI_NA_SESJE = 3
 MAX_DLUGOSC_POZYCJI = 240
@@ -389,8 +389,9 @@ def weryfikuj_przez_ai(
         "messages": zbuduj_messages(payload),
         "temperature": 0.1,
         "max_tokens": max_tokens,
-        # Modele rozumujące (np. domyślny DeepSeek) potrafią zużyć cały limit
-        # max_tokens na rozumowanie i zwrócić puste content. "low" ogranicza ten budżet.
+        # Domyślny DeepSeek potrafi zużyć cały limit max_tokens na rozumowanie
+        # i zwrócić puste content. "none" wyłącza rozumowanie (model nadal
+        # odpowiada bezpośrednio w JSON), więc limit wystarcza na zwięzłą odpowiedź.
         "reasoning": {"effort": REASONING_EFFORT},
         "response_format": {"type": "json_object"},
     }

@@ -167,7 +167,7 @@ def test_weryfikuj_przez_ai_wysyla_poprawny_request(monkeypatch):
     assert przechwycone["headers"]["HTTP-Referer"] == "https://kalkulator-prawny.streamlit.app/"
     assert przechwycone["json"]["model"] == "test/model"
     assert przechwycone["json"]["max_tokens"] > 0
-    assert przechwycone["json"]["reasoning"] == {"effort": "low"}
+    assert przechwycone["json"]["reasoning"] == {"effort": "none"}
     assert przechwycone["json"]["messages"][0]["role"] == "system"
     assert "2026-12-28" in przechwycone["json"]["messages"][1]["content"]
     assert rezultat["wynik"]["ocena"] == "zgodny"
