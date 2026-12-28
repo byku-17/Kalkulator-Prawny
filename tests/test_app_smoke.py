@@ -148,14 +148,12 @@ def test_weryfikacja_ai_cache_i_globalny_limit(app_klient, tmp_path, monkeypatch
         encoding="utf-8",
     )
 
-    tresc = _json.dumps(
-        {
-            "ocena": "zgodny",
-            "podsumowanie": "Termin 31.12.2028 wynika z daty wymagalności i reguły końca roku.",
-            "watpliwosci": [],
-            "braki_danych": [],
-        }
-    )
+    odpowiedz_ai = {
+        "ocena": "zgodny",
+        "podsumowanie": "Termin 31.12.2028 wynika z daty wymagalności i reguły końca roku.",
+        "watpliwosci": [],
+        "braki_danych": [],
+    }
     wywolania = []
 
     class _FakeResponse:
@@ -165,7 +163,7 @@ def test_weryfikacja_ai_cache_i_globalny_limit(app_klient, tmp_path, monkeypatch
         def json(self):
             return {
                 "model": "test/model",
-                "choices": [{"finish_reason": "stop", "message": {"content": tresc}}],
+                "choices": [{"finish_reason": "stop", "message": {"content": _json.dumps(odpowiedz_ai)}}],
                 "usage": {"prompt_tokens": 5, "completion_tokens": 5, "total_tokens": 10, "cost": 0.0001},
             }
 
@@ -201,6 +199,47 @@ def test_weryfikacja_ai_cache_i_globalny_limit(app_klient, tmp_path, monkeypatch
         assert not at.exception
         assert len(wywolania) == 1
         assert any("pamięci sesji" in m.value for m in at.caption)
+
+        at.checkbox(key="etap_karny").set_value(True).run()
+        at.date_input(key="data_czynu").set_value(date(2021, 12, 9)).run()
+        at.multiselect(key="kwalifikacje").set_value(
+            [
+                "Oszustwo (art. 286 § 1 k.k.) – zagrożenie do 8 lat",
+                "Wyłudzenie kredytu (art. 297 § 1 k.k.) – 3 mies.–5 lat",
+            ]
+        ).run()
+        at.button(key="btn_sprawdz").click().run()
+
+        # Sama ocena części karnej nie wystarcza do pokazania wspólnego werdyktu.
+        odpowiedz_ai["sprawdzenia"] = [
+            {"nr_wyniku": 2, "ocena": "zgodny", "uzasadnienie": "Termin karny: 09.12.2036."},
+            {"nr_wyniku": 3, "ocena": "zgodny", "uzasadnienie": "Termin karny: 09.12.2031."},
+        ]
+        at.button(key="btn_ai_weryfikuj").click().run()
+        assert not at.exception
+        assert any("brak osobnej oceny wszystkich wyników" in m.value for m in at.error)
+        assert not any("AI — nie wykryto rozbieżności w obliczeniu" in m.value for m in at.success)
+
+        # Kolejna próba pokrywa oba wyniki, które są pokazane w kolejności z kalkulatora.
+        odpowiedz_ai["sprawdzenia"].append(
+            {"nr_wyniku": 1, "ocena": "zgodny", "uzasadnienie": "Termin cywilny: 31.12.2028."}
+        )
+        at.button(key="btn_ai_weryfikuj").click().run()
+        assert not at.exception
+        assert len(wywolania) == 3
+        dane = _json.loads(wywolania[-1].split("\n", 1)[1])
+        assert [
+            wynik["nr_wyniku"]
+            for obszar in dane["wynik_algorytmu"]["obszary"]
+            for wynik in obszar["wyniki"]
+        ] == [1, 2, 3]
+        komentarze = [
+            m.value for m in at.markdown if "Termin cywilny:" in m.value or "Termin karny:" in m.value
+        ]
+        assert len(komentarze) == 3
+        assert "Roszczenie / tytuł wykonawczy" in komentarze[0]
+        assert "Karalność: Oszustwo" in komentarze[1]
+        assert "Karalność: Wyłudzenie kredytu" in komentarze[2]
     finally:
         SECRETS.write_text(backup or f'HASLO_DO_APLIKACJI = "{HASLO_TESTOWE}"\n', encoding="utf-8")
 

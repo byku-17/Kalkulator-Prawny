@@ -363,6 +363,11 @@ def _pokaz_ai_wynik(rezultat: dict) -> None:
     else:
         st.warning(f"⚠️ **AI — niezweryfikowana ocena:** {podsumowanie}")
 
+    if wynik.get("sprawdzenia"):
+        st.markdown("**Sprawdzenie poszczególnych wyników:**")
+        for sprawdzenie in wynik["sprawdzenia"]:
+            st.markdown(f"- **{sprawdzenie['obszar']}** — {sprawdzenie['uzasadnienie']}")
+
     if wynik.get("watpliwosci"):
         st.markdown("**Wątpliwości (z podstawą prawną):**")
         for pozycja in wynik["watpliwosci"]:

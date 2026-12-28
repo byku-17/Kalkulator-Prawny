@@ -108,16 +108,24 @@ Oceń wynik dla podanych danych i założeń. Nie rozstrzygaj całej sprawy praw
    stosuj tylko przy konkretnej niejasności, która może zmienić sprawdzany
    termin lub status. Wskaż jak, bez przypuszczeń i powtarzania tego samego
    punktu w dwóch listach. Nie wymyślaj przepisów, faktów ani dat.
+5. Jeżeli wyniki mają pole nr_wyniku, dodaj pole "sprawdzenia" z osobnym
+   wpisem dla każdego numeru, w tym dla wyników cywilnych i karnych.
+   Skopiuj numer, dodaj ocenę z tego samego zestawu i jedno zdanie o dacie,
+   statusie i zastosowanej regule albo o tym, czego nie da się ustalić.
+   Ogólna ocena "zgodny" wymaga zgodności wszystkich wyników. Gdy zwracasz
+   "sprawdzenia", podsumuj całość krótko, bez powtarzania uzasadnień.
 
-Pisz po polsku, maksymalnie 2 zdania podsumowania i do 2 punktów w każdej
-liście. Zwróć wyłącznie poprawny JSON:
+Pisz po polsku. Podsumowanie ma najwyżej 2 zdania, a każda z list
+watpliwosci i braki_danych ma do 2 punktów. Zwróć wyłącznie poprawny JSON:
 {
   "ocena": "zgodny" | "do_weryfikacji" | "rozbieznosc" | "brak_danych",
   "podsumowanie": "krótkie podsumowanie",
   "watpliwosci": [{"artykul": "podstawa sprawdzanego kroku", "problem": "konkretna różnica"}],
-  "braki_danych": ["konkretny brak i jego wpływ"]
+  "braki_danych": ["konkretny brak i jego wpływ"],
+  "sprawdzenia": [{"nr_wyniku": 1, "ocena": "zgodny", "uzasadnienie": "krótkie wyjaśnienie"}]
 }
-Puste listy zapisuj jako []. Nie udzielaj porady prawnej.
+Puste listy zapisuj jako []. Gdy wyniki nie mają numerów, pomiń pole sprawdzenia.
+Nie udzielaj porady prawnej.
 """
 
 
@@ -199,7 +207,16 @@ def zbuduj_payload_ai(
         "dane_wejsciowe": dane_wejsciowe,
         "wynik_algorytmu": {"obszary": sekcje},
     }
-    return _oczysc(payload)
+    payload = _oczysc(payload)
+    wyniki = [
+        wynik
+        for obszar in payload.get("wynik_algorytmu", {}).get("obszary", [])
+        for wynik in obszar.get("wyniki", [])
+    ]
+    if len(wyniki) > 1:
+        for numer, wynik in enumerate(wyniki, start=1):
+            wynik["nr_wyniku"] = numer
+    return payload
 
 
 def hash_payload(payload: dict[str, Any]) -> str:
@@ -345,7 +362,35 @@ def _odblokuj_json(tekst: str) -> str:
     return oczyszczony
 
 
-def parsuj_odpowiedz(tresc: str) -> dict[str, Any]:
+def _sprawdz_pokrycie_wynikow(dane: dict, ocena_ogolna: str, etykiety: dict[int, str]) -> list[dict[str, str]]:
+    """Wymaga jednego uzasadnienia na każdy wynik wysłany do AI."""
+    pozycje = dane.get("sprawdzenia")
+    if not isinstance(pozycje, list):
+        raise _bledna_struktura("brak osobnej oceny wszystkich wyników")
+    sprawdzenia = {}
+    for pozycja in pozycje:
+        if not isinstance(pozycja, dict):
+            raise _bledna_struktura("nieprawidłowa ocena pojedynczego wyniku")
+        numer = pozycja.get("nr_wyniku")
+        if type(numer) is not int or numer not in etykiety or numer in sprawdzenia:
+            raise _bledna_struktura("nieprawidłowy lub powtórzony numer wyniku")
+        ocena = _normalizuj_ocene(pozycja.get("ocena"))
+        uzasadnienie = pozycja.get("uzasadnienie")
+        if (
+            ocena not in _OBSLUGIWANE_OCENY
+            or not isinstance(uzasadnienie, str)
+            or not uzasadnienie.strip()
+        ):
+            raise _bledna_struktura("brak poprawnej oceny lub uzasadnienia pojedynczego wyniku")
+        if ocena_ogolna == OCENA_ZGODNY and ocena != OCENA_ZGODNY:
+            raise _bledna_struktura("ocena ogólna jest sprzeczna z oceną pojedynczego wyniku")
+        sprawdzenia[numer] = {"obszar": etykiety[numer], "uzasadnienie": _przytnij(uzasadnienie)}
+    if sprawdzenia.keys() != etykiety.keys():
+        raise _bledna_struktura("brak osobnej oceny wszystkich wyników")
+    return [sprawdzenia[numer] for numer in etykiety]
+
+
+def parsuj_odpowiedz(tresc: str, *, etykiety_wynikow: dict[int, str] | None = None) -> dict[str, Any]:
     """Parsuje i ściśle waliduje odpowiedź modelu.
 
     Akceptuje wyłącznie kompletny JSON (opcjonalnie w bloku markdown).
@@ -376,7 +421,10 @@ def parsuj_odpowiedz(tresc: str) -> dict[str, Any]:
             "Model zwrócił niepełną odpowiedź (ucięty lub nieprawidłowy JSON). "
             "Weryfikacja została odrzucona — spróbuj ponownie."
         )
-    return zwaliduj_i_znormalizuj_odpowiedz(dane)
+    ocena = zwaliduj_i_znormalizuj_odpowiedz(dane)
+    if etykiety_wynikow:
+        ocena["sprawdzenia"] = _sprawdz_pokrycie_wynikow(dane, ocena["ocena"], etykiety_wynikow)
+    return ocena
 
 
 def weryfikuj_przez_ai(
@@ -484,8 +532,18 @@ def weryfikuj_przez_ai(
         )
     tresc = tresc if isinstance(tresc, str) else _tekst(tresc)
 
+    etykiety_wynikow = {}
+    for obszar in payload.get("wynik_algorytmu", {}).get("obszary", []):
+        wyniki = obszar.get("wyniki", [])
+        for wynik in wyniki:
+            if "nr_wyniku" in wynik:
+                nazwa_obszaru = obszar.get("obszar", "Wynik")
+                if len(wyniki) > 1 and wynik.get("nazwa"):
+                    nazwa_obszaru += f" — {wynik['nazwa']}"
+                etykiety_wynikow[wynik["nr_wyniku"]] = nazwa_obszaru
+
     return {
-        "wynik": parsuj_odpowiedz(tresc),
+        "wynik": parsuj_odpowiedz(tresc, etykiety_wynikow=etykiety_wynikow),
         "model": _tekst(dane.get("model")) or wybrany_model,
         "usage": dane.get("usage") if isinstance(dane.get("usage"), dict) else {},
     }
