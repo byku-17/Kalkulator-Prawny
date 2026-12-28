@@ -160,8 +160,13 @@ with ck1:
     etap_cywilny = st.checkbox("Jest wyrok / nakaz cywilny (tytuł wykonawczy)", key="etap_cywilny")
     etap_egzekucja = st.checkbox("Egzekucja komornicza", key="etap_egzekucja")
 with ck2:
-    etap_karny = st.checkbox("Postępowanie karne (zawiadomienie / skazanie)", key="etap_karny")
     etap_zatarcie = st.checkbox("Zatarcie skazania (KRK)", key="etap_zatarcie")
+
+etap_karny = st.checkbox(
+    "Sprawdź karalność podejrzewanego czynu",
+    key="etap_karny",
+    help="Możesz sprawdzić orientacyjny termin także przed złożeniem zawiadomienia.",
+)
 
 st.divider()
 
@@ -237,14 +242,23 @@ if etap_egzekucja:
     data_umor_egzekucji = st.date_input("Data umorzenia egzekucji (jeśli było)", value=None, min_value=MIN_DATE, max_value=MAX_DATE, key="data_umor_egzekucji")
 
 if etap_karny:
-    st.subheader("Postępowanie karne")
-    data_czynu = st.date_input("Data popełnienia czynu", value=None, min_value=MIN_DATE, max_value=MAX_DATE, key="data_czynu")
+    st.subheader("Dane do oceny karalności")
+    if jest_klient:
+        st.caption("Sam brak spłaty nie przesądza o oszustwie. Wybierz kwalifikację, którą chcesz sprawdzić.")
+    data_czynu = st.date_input(
+        "Data podejrzewanego czynu", value=None, min_value=MIN_DATE, max_value=MAX_DATE, key="data_czynu",
+        help="Podaj datę zdarzenia, które chcesz ocenić. Data wymagalności nie jest używana w tym obliczeniu.",
+    )
     kwalifikacje = st.multiselect(
-        "Kwalifikacje czynów (można wybrać kilka – sprawy wielowątkowe)",
+        "Przyjmij kwalifikację do obliczenia (można wybrać kilka)",
         list(OPCJE_KK.keys()),
         key="kwalifikacje"
     )
-    wszczecie_k = st.date_input("Data wszczęcia postępowania karnego", value=None, min_value=MIN_DATE, max_value=MAX_DATE, key="wszczecie_k")
+    wszczecie_k = st.date_input(
+        "Data wszczęcia postępowania karnego (jeśli je wszczęto)",
+        value=None, min_value=MIN_DATE, max_value=MAX_DATE, key="wszczecie_k",
+        help="Wpisz datę formalnego wszczęcia postępowania, jeśli ją znasz.",
+    )
     umorzenie_k = st.date_input("Data umorzenia postępowania karnego", value=None, min_value=MIN_DATE, max_value=MAX_DATE, key="umorzenie_k")
 
 if etap_zatarcie or etap_karny:
@@ -277,9 +291,9 @@ def _karta_cywilna(wynik: WynikAnalizyCywilnej) -> None:
         if w.status == "W_TOKU":
             st.info(f"⏸️ **{w.nazwa}**: egzekucja w toku — przedawnienie nie biegnie do jej zakończenia.")
         elif w.status == "OK":
-            st.success(f"✅ **{w.nazwa}**: nieprzedawnione do **{w.termin.strftime('%d.%m.%Y')}** — wierzyciel może działać.")
+            st.success(f"✅ **{w.nazwa}**: termin przedawnienia według podanych danych: **{w.termin.strftime('%d.%m.%Y')}** (termin jeszcze nie upłynął).")
         elif w.status == "PRZEDAWNIONE":
-            st.error(f"❌ **{w.nazwa}**: przedawnione **{w.termin.strftime('%d.%m.%Y')}** — nic nie zrobisz.")
+            st.error(f"❌ **{w.nazwa}**: termin przedawnienia według podanych danych upłynął **{w.termin.strftime('%d.%m.%Y')}**.")
         st.caption(f"📜 {w.podstawa_prawna}")
         if w.zalozenia:
             with st.expander("🔍 Założenia i przebieg obliczeń"):
@@ -294,7 +308,7 @@ def _karta_karna(wynik: WynikAnalizyKarne) -> None:
         if w.status == "BRAK_DANYCH":
             st.warning(f"❓ **{w.nazwa}**: dane niewystarczające.")
         elif w.status == "TRWA":
-            st.success(f"✅ **{w.nazwa}**: karalność do **{w.termin.strftime('%d.%m.%Y')}** — można zawiadomić prokuraturę.")
+            st.success(f"✅ **{w.nazwa}**: dla wybranej kwalifikacji termin jeszcze nie upłynął (**{w.termin.strftime('%d.%m.%Y')}**).")
         else:
             st.error(f"❌ **{w.nazwa}**: karalność wygasła **{w.termin.strftime('%d.%m.%Y')}**.")
         st.caption(f"📜 {w.podstawa_prawna}")
@@ -495,8 +509,10 @@ def _wyswietl_wynik(dane_wyniku: dict, snapshot_biezacy: dict) -> None:
             st.info("ℹ️ Nie wybrano żadnego etapu do analizy. Zaznacz co już się stało, aby uzyskać wynik.")
 
     # --- Karne: karalność (per czyn) ---
+    dane_wejsciowe = dane_wyniku["dane_wejsciowe"]
     if wyniki_karne:
-        st.markdown("#### Karalność (możliwość ścigania)")
+        st.markdown("#### Karalność podejrzewanego czynu")
+        st.caption("Terminy orientacyjne dla wybranych kwalifikacji. Kalkulator nie stwierdza popełnienia przestępstwa.")
         terminy = []
         for kwal, wk in wyniki_karne:
             st.markdown(f"**{kwal}**")
@@ -506,6 +522,22 @@ def _wyswietl_wynik(dane_wyniku: dict, snapshot_biezacy: dict) -> None:
                 terminy.append(wk.wyniki[0].termin)
         if len(terminy) > 1:
             st.info(f"➡️ Najdłuższy termin karalności: **{max(terminy).strftime('%d.%m.%Y')}**.")
+
+    elif dane_wyniku["etap_karny"]:
+        st.markdown("#### Karalność podejrzewanego czynu")
+        braki = []
+        if not dane_wejsciowe.get("data_czynu"):
+            braki.append("podaj datę podejrzewanego czynu")
+        if not dane_wejsciowe.get("kwalifikacje"):
+            braki.append("wybierz kwalifikację do obliczenia")
+        if braki:
+            st.info("Nie obliczono terminu karalności: " + " i ".join(braki) + ".")
+    elif wynik_cywilny and wynik_cywilny.wyniki:
+        st.markdown("#### Karalność podejrzewanego czynu")
+        st.info(
+            "Nie oceniano karalności. Jeśli podejrzewasz przestępstwo, zaznacz "
+            "„Sprawdź karalność podejrzewanego czynu” i podaj dane do tej analizy."
+        )
 
     # --- Wykonanie kary (tytuł wykonawczy karny) ---
     if wynik_wykonania is not None:
@@ -538,7 +570,7 @@ snapshot_biezacy = {
         "brak_postepowania": etap_brak,
         "wyrok_lub_nakaz_cywilny": etap_cywilny,
         "egzekucja_komornicza": etap_egzekucja,
-        "postepowanie_karne": etap_karny,
+        "sprawdzenie_karalnosci": etap_karny,
         "zatarcie_skazania": etap_zatarcie,
     },
     "data_zawarcia_umowy": _iso(data_zawarcia_umowy),

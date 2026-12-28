@@ -60,7 +60,7 @@ def test_analiza_karna_poprawne_dane(app_klient):
     at = app_klient
     # Zmień typ na "Deficyt – osoba trzecia" (radio index 3)
     at.radio(key="typ_sprawy").set_value("Deficyt – osoba trzecia").run()
-    # Zaznacz "Postępowanie karne"
+    # Włącz ocenę karalności
     at.checkbox(key="etap_karny").set_value(True).run()
     at.date_input(key="data_czynu").set_value(date(2022, 5, 1)).run()
     at.multiselect(key="kwalifikacje").set_value(["Oszustwo (art. 286 § 1 k.k.) – zagrożenie do 8 lat"]).run()
@@ -75,6 +75,47 @@ def _ustaw_klienta(at, data_wymagalnosci):
     for klucz in ("etap_cywilny", "etap_egzekucja", "etap_karny", "etap_zatarcie"):
         at.checkbox(key=klucz).set_value(False).run()
     at.date_input(key="data_wymagalnosci").set_value(data_wymagalnosci).run()
+
+
+def test_karalnosc_przy_pozyczce_bez_wszczetego_postepowania(app_klient):
+    at = app_klient
+    _ustaw_klienta(at, date(2022, 12, 29))
+    at.text_area[0].set_value("").run()
+    at.button(key="btn_sprawdz").click().run()
+
+    assert any("Nie oceniano karalności" in m.value for m in at.info)
+    assert at.session_state["wynik_analizy"]["wyniki_karne"] == []
+    assert not any("nic nie zrobisz" in m.value for m in at.error)
+
+    at.checkbox(key="etap_karny").set_value(True).run()
+    at.button(key="btn_sprawdz").click().run()
+    assert any(
+        "podaj datę podejrzewanego czynu i wybierz kwalifikację do obliczenia" in m.value
+        for m in at.info
+    )
+    assert at.session_state["wynik_analizy"]["wyniki_karne"] == []
+
+    at.date_input(key="data_czynu").set_value(date(2022, 12, 1)).run()
+    at.multiselect(key="kwalifikacje").set_value(
+        ["Oszustwo (art. 286 § 1 k.k.) – zagrożenie do 8 lat"]
+    ).run()
+    assert at.date_input(key="wszczecie_k").value is None
+    at.button(key="btn_sprawdz").click().run()
+
+    assert not at.exception
+    wynik = at.session_state["wynik_analizy"]
+    assert wynik["wynik_cywilny"].wyniki[0].termin == date(2025, 12, 31)
+    assert wynik["wyniki_karne"][0][1].wyniki[0].termin == date(2037, 12, 1)
+    assert any("31.12.2025" in m.value for m in [*at.success, *at.error])
+    assert any("01.12.2037" in m.value for m in [*at.success, *at.error])
+
+    # Ocena karalności działa też bez cywilnej daty wymagalności.
+    at.date_input(key="data_wymagalnosci").set_value(None).run()
+    at.button(key="btn_sprawdz").click().run()
+    assert not at.exception
+    wynik = at.session_state["wynik_analizy"]
+    assert wynik["wynik_cywilny"] is None
+    assert wynik["wyniki_karne"][0][1].wyniki[0].termin == date(2037, 12, 1)
 
 
 def test_zmiana_formularza_ukrywa_poprzednia_ocena_ai(app_klient):

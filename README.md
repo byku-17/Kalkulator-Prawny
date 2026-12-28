@@ -33,11 +33,15 @@ Aplikacja webowa (Streamlit), logika oddzielona od interfejsu i pokryta testami.
 
 Interfejs prowadzi przez dwa pytania:
 1. **Typ sprawy** – klient (pożyczka / karta kredytowa) lub deficyt (pracownik / osoba trzecia).
-2. **Co już się stało** – brak postępowania, wyrok/nakaz cywilny, egzekucja,
-   postępowanie karne, zatarcie skazania.
+2. **Co już się stało** – brak postępowania, wyrok/nakaz cywilny, egzekucja
+   lub zatarcie skazania. Można też osobno wybrać ocenę karalności.
 
-Pola pokazują się tylko dla wybranych etapów, a wynik to **karta decyzyjna**
-(„nieprzedawnione do X – możesz działać" / „przedawnione – nic nie zrobisz").
+Wynik cywilny pokazuje termin przedawnienia roszczenia według podanych danych.
+Aby sprawdzić karalność podejrzewanego czynu, także w sprawie pożyczki lub karty
+kredytowej, zaznacz „Sprawdź karalność podejrzewanego czynu”, podaj datę tego
+czynu i wybierz kwalifikację do obliczenia. Wszczęcie postępowania nie jest
+warunkiem obliczenia terminu podstawowego. Sam brak spłaty nie przesądza
+o popełnieniu oszustwa.
 
 - **Roszczenie z umowy pożyczki / karty** – art. 118 k.c. w zw. z art. 720 k.c. (3 lata + koniec roku),
   wpłaty (art. 123), egzekucja (art. 123 § 1 pkt 1, art. 124).
