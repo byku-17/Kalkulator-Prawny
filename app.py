@@ -348,17 +348,20 @@ def _pokaz_ai_wynik(rezultat: dict) -> None:
     else:
         st.info(f"ℹ️ **AI — brak ustrukturyzowanej oceny:** {podsumowanie}")
 
-    if wynik.get("rozbieznosci"):
-        st.markdown("**Rozbieżności wskazane przez AI:**")
-        for pozycja in wynik["rozbieznosci"]:
-            st.markdown(f"- {pozycja}")
-    if wynik.get("braki_i_ryzyka"):
-        st.markdown("**Braki i ryzyka:**")
-        for pozycja in wynik["braki_i_ryzyka"]:
-            st.markdown(f"- {pozycja}")
-    if wynik.get("wnioski"):
-        st.markdown("**Wnioski kontrolne:**")
-        for pozycja in wynik["wnioski"]:
+    if wynik.get("watpliwosci"):
+        st.markdown("**Wątpliwości (z podstawą prawną):**")
+        for pozycja in wynik["watpliwosci"]:
+            artykul = pozycja.get("artykul", "")
+            problem = pozycja.get("problem", "")
+            if artykul and problem:
+                st.markdown(f"- **{artykul}** — {problem}")
+            elif artykul:
+                st.markdown(f"- **{artykul}**")
+            else:
+                st.markdown(f"- {problem}")
+    if wynik.get("braki_danych"):
+        st.markdown("**Braki danych / ryzyka:**")
+        for pozycja in wynik["braki_danych"]:
             st.markdown(f"- {pozycja}")
 
     usage = rezultat.get("usage") or {}

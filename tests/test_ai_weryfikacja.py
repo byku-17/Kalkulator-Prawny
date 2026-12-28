@@ -71,33 +71,59 @@ def test_parsowanie_poprawnego_json_w_bloku_markdown():
     {
       "ocena": "OK",
       "podsumowanie": "Termin wygląda poprawnie.",
-      "rozbieznosci": [],
-      "braki_i_ryzyka": ["Brak informacji o egzekucji"],
-      "wnioski": "Brak zastrzeżeń."
+      "watpliwosci": [
+        {"artykul": "Art. 118 § 1 k.c.", "problem": "Sporna reguła końca roku."}
+      ],
+      "braki_danych": ["Brak informacji o egzekucji"]
     }
     ```"""
     wynik = parsuj_odpowiedz(tresc)
     assert wynik["ocena"] == "zgodny"
     assert wynik["podsumowanie"] == "Termin wygląda poprawnie."
-    assert wynik["rozbieznosci"] == []
-    assert wynik["braki_i_ryzyka"] == ["Brak informacji o egzekucji"]
-    assert wynik["wnioski"] == ["Brak zastrzeżeń."]
+    assert wynik["watpliwosci"] == [
+        {"artykul": "Art. 118 § 1 k.c.", "problem": "Sporna reguła końca roku."}
+    ]
+    assert wynik["braki_danych"] == ["Brak informacji o egzekucji"]
 
 
 def test_parsowanie_json_z_dodatkowym_tekstem_i_aliasami_ocen():
     wynik = parsuj_odpowiedz('Oto wynik: {"ocena": "błąd", "podsumowanie": "Zły termin"} koniec')
     assert wynik["ocena"] == "rozbieznosc"
-    assert wynik["rozbieznosci"] == []
+    assert wynik["watpliwosci"] == []
 
     wynik2 = parsuj_odpowiedz('{"ocena": "brak danych", "podsumowanie": "Brak daty"}')
     assert wynik2["ocena"] == "brak_danych"
+
+    wynik3 = parsuj_odpowiedz(
+        '{"ocena": "do_weryfikacji", "podsumowanie": "Sprawdź", '
+        '"rozbieznosci": ["Art. 291 § 2 k.p. — mieszanie terminów"], '
+        '"braki_i_ryzyka": ["Brak daty umowy"]}'
+    )
+    assert wynik3["ocena"] == "do_weryfikacji"
+    assert wynik3["watpliwosci"][0]["problem"].startswith("Art. 291 § 2 k.p.")
+    assert wynik3["braki_danych"] == ["Brak daty umowy"]
+
+
+def test_parsowanie_uszkodzonego_json_odzyskuje_pola():
+    ucieta = (
+        '{"ocena": "do_weryfikacji", "podsumowanie": "Termin wymaga sprawdzenia.", '
+        '"watpliwosci": [{"artykul": "Art. 291 § 2 k.p.", "problem": "Mieszanie terminów."}, '
+        '{"artykul": "Art. 118 § 1 k.c.", "problem": "Reguła końca roku."}, '
+        '{"artykul": "Art. 442¹ k.c.", "problem": "Ucięty wpis bez klauzuli'
+    )
+    wynik = parsuj_odpowiedz(ucieta)
+    assert wynik["ocena"] == "do_weryfikacji"
+    assert wynik["podsumowanie"] == "Termin wymaga sprawdzenia."
+    assert len(wynik["watpliwosci"]) == 2
+    assert wynik["watpliwosci"][0]["artykul"] == "Art. 291 § 2 k.p."
 
 
 def test_parsowanie_tekstu_bez_jsona_nie_wybucha():
     wynik = parsuj_odpowiedz("Model nie zwrócił JSON-a, tylko tekst.")
     assert wynik["ocena"] == "nieznana"
     assert "Model nie zwrócił" in wynik["podsumowanie"]
-    assert wynik["rozbieznosci"] == []
+    assert wynik["watpliwosci"] == []
+    assert wynik["braki_danych"] == []
 
     pusty = parsuj_odpowiedz("")
     assert pusty["ocena"] == "nieznana"

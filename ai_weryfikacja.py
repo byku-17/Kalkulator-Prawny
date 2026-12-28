@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from datetime import date, datetime
 from typing import Any
 
@@ -27,11 +28,12 @@ OPENROUTER_HTTP_REFERER = "https://kalkulator-prawny.streamlit.app/"
 # Można nadpisać sekretem OPENROUTER_MODEL.
 DEFAULT_MODEL = "deepseek/deepseek-v4.1-flash"
 
-MAX_TOKENS = 900
+MAX_TOKENS = 1600
 REQUEST_TIMEOUT = 60
 MAX_WERYFIKACJI_NA_SESJE = 3
-MAX_DLUGOSC_POZYCJI = 600
-MAX_POZYCJI_LISTY = 10
+MAX_DLUGOSC_POZYCJI = 240
+MAX_DLUGOSC_PODSUMOWANIA = 300
+MAX_POZYCJI_LISTY = 3
 
 OCENA_ZGODNY = "zgodny"
 OCENA_DO_WERYFIKACJI = "do_weryfikacji"
@@ -70,23 +72,29 @@ SYSTEM_PROMPT = """Jesteś asystentem kontroli jakości w polskim kalkulatorze \
 przedawnienia roszczeń i karalności. Otrzymasz dane wejściowe oraz wynik \
 deterministycznego algorytmu w formacie JSON.
 
+Odpowiadaj ZWIĘŹLE, KONKRETNIE i po polsku. Nie streszczaj całego wyniku ani \
+danych wejściowych, nie powtarzaj tych samych informacji, nie pisz ogólników.
 Twoim zadaniem jest niezależna weryfikacja poprawności wyniku algorytmu:
-1. Sprawdź, czy termin i status wynikają z podanej podstawy prawnej oraz dat \
-(uwzględnij wpłaty/uznania długu, egzekucję, tytuł wykonawczy, przepisy przejściowe).
-2. Sprawdź, czy status odpowiada dacie oceny (data_oceny) i czy nie pominięto \
-okoliczności wpływających na bieg terminu.
-3. Nie wymyślaj przepisów, faktów ani dat. Jeśli brakuje danych lub nie masz \
-pewności, użyj oceny "do_weryfikacji" albo "brak_danych" i opisz czego brakuje.
-4. Nie udzielaj porady prawnej ani rekomendacji dla konkretnej sprawy.
-5. Zwróć WYŁĄCZNIE poprawny JSON (bez markdown i komentarzy) o strukturze:
+1. Sprawdź termin, status i podstawę prawną (uwzględnij wpłaty/uznania długu, \
+egzekucję, tytuł wykonawczy, przepisy przejściowe).
+2. Wypisz wyłącznie realne wątpliwości — każdą wskaż z konkretnym artykułem \
+(np. "Art. 291 § 2 k.p.", "Art. 118 § 1 k.c.") i krótkim opisem problemu.
+3. Jeśli wynik jest poprawny, użyj oceny "zgodny" i zostaw puste listy.
+4. Jeśli brakuje danych lub nie masz pewności, użyj "do_weryfikacji" albo \
+"brak_danych" i krótko wskaż czego brakuje. Nie wymyślaj przepisów, faktów ani dat.
+5. Nie udzielaj porady prawnej ani rekomendacji dla konkretnej sprawy.
+6. Limity długości: podsumowanie maks. 2 zdania (do 250 znaków); maks. 3 \
+wątpliwości; maks. 3 braki danych; każdy punkt do 160 znaków.
+7. Zwróć WYŁĄCZNIE poprawny JSON (bez markdown i komentarzy) o strukturze:
 {
   "ocena": "zgodny" | "do_weryfikacji" | "rozbieznosc" | "brak_danych",
-  "podsumowanie": "1-3 zwięzłe zdania",
-  "rozbieznosci": ["konkretna rozbieżność lub pusty obiekt, jeśli brak"],
-  "braki_i_ryzyka": ["brakujące dane lub ryzyko interpretacyjne"],
-  "wnioski": ["krótkie wnioski kontrolne"]
+  "podsumowanie": "maks. 2 zdania",
+  "watpliwosci": [
+    {"artykul": "Art. ...", "problem": "maks. 1 zdanie"}
+  ],
+  "braki_danych": ["krótki brak lub ryzyko"]
 }
-Pole "rozbieznosci" wypełniaj tylko przy realnych błędach; puste listy zapisuj jako [].
+Puste listy zapisuj jako [].
 """
 
 
@@ -221,15 +229,41 @@ def _normalizuj_ocene(wartosc: Any) -> str:
     return OCENA_NIEZNANA
 
 
+def _normalizuj_watpliwosci(wartosc: Any) -> list[dict[str, str]]:
+    if not isinstance(wartosc, list):
+        return []
+    wynik: list[dict[str, str]] = []
+    for pozycja in wartosc[:MAX_POZYCJI_LISTY]:
+        if isinstance(pozycja, dict):
+            artykul = _przytnij(
+                pozycja.get("artykul") or pozycja.get("artykuł") or pozycja.get("przepis"), 80
+            )
+            problem = _przytnij(
+                pozycja.get("problem") or pozycja.get("opis") or pozycja.get("tresc"), MAX_DLUGOSC_POZYCJI
+            )
+            if artykul or problem:
+                wynik.append({"artykul": artykul, "problem": problem})
+        else:
+            tekst = _przytnij(pozycja, MAX_DLUGOSC_POZYCJI)
+            if tekst:
+                wynik.append({"artykul": "", "problem": tekst})
+    return wynik
+
+
 def normalizuj_odpowiedz(dane: dict[str, Any]) -> dict[str, Any]:
     """Sprowadza odpowiedź modelu do bezpiecznego, przewidywalnego kształtu."""
-    podsumowanie = _przytnij(dane.get("podsumowanie"), 1500)
+    podsumowanie = _przytnij(dane.get("podsumowanie"), MAX_DLUGOSC_PODSUMOWANIA)
+    watpliwosci = _normalizuj_watpliwosci(dane.get("watpliwosci"))
+    if not watpliwosci and dane.get("rozbieznosci"):
+        watpliwosci = _normalizuj_watpliwosci(dane.get("rozbieznosci"))
+    braki = _lista_tekstow(dane.get("braki_danych"))
+    if not braki and dane.get("braki_i_ryzyka"):
+        braki = _lista_tekstow(dane.get("braki_i_ryzyka"))
     return {
         "ocena": _normalizuj_ocene(dane.get("ocena")),
         "podsumowanie": podsumowanie,
-        "rozbieznosci": _lista_tekstow(dane.get("rozbieznosci")),
-        "braki_i_ryzyka": _lista_tekstow(dane.get("braki_i_ryzyka")),
-        "wnioski": _lista_tekstow(dane.get("wnioski")),
+        "watpliwosci": watpliwosci,
+        "braki_danych": braki,
     }
 
 
@@ -261,17 +295,67 @@ def _wyciagnij_json(tekst: str) -> dict[str, Any] | None:
     return None
 
 
+def _odkoduj_json_string(fragment: str) -> str:
+    try:
+        wartosc = json.loads('"' + fragment + '"')
+        return wartosc if isinstance(wartosc, str) else fragment
+    except (ValueError, TypeError):
+        return fragment
+
+
+def _odzyskaj_z_uszkodzonego_json(tekst: str) -> dict[str, Any] | None:
+    """Odzyskuje kluczowe pola, gdy JSON jest ucięty (np. limit tokenów)."""
+    ocena = re.search(r'"ocena"\s*:\s*"((?:[^"\\]|\\.)*)"', tekst)
+    podsumowanie = re.search(r'"podsumowanie"\s*:\s*"((?:[^"\\]|\\.)*)"', tekst)
+    if not ocena and not podsumowanie:
+        return None
+    dane: dict[str, Any] = {}
+    if ocena:
+        dane["ocena"] = _odkoduj_json_string(ocena.group(1))
+    if podsumowanie:
+        dane["podsumowanie"] = _odkoduj_json_string(podsumowanie.group(1))
+
+    watpliwosci = []
+    for dopasowanie in re.finditer(
+        r'\{\s*"artykul"\s*:\s*"((?:[^"\\]|\\.)*)"\s*,\s*"problem"\s*:\s*"((?:[^"\\]|\\.)*)"\s*\}',
+        tekst,
+    ):
+        watpliwosci.append(
+            {
+                "artykul": _odkoduj_json_string(dopasowanie.group(1)),
+                "problem": _odkoduj_json_string(dopasowanie.group(2)),
+            }
+        )
+    if watpliwosci:
+        dane["watpliwosci"] = watpliwosci
+
+    indeks_brakow = tekst.find('"braki_danych"')
+    if indeks_brakow != -1:
+        ogon = tekst[indeks_brakow:]
+        dwukropek = ogon.find(":")
+        if dwukropek != -1:
+            ogon = ogon[dwukropek + 1 :]
+            braki = [
+                _odkoduj_json_string(m.group(1))
+                for m in re.finditer(r'"((?:[^"\\]|\\.)*)"', ogon)
+            ]
+            if braki:
+                dane["braki_danych"] = braki
+    return dane
+
+
 def parsuj_odpowiedz(tresc: str) -> dict[str, Any]:
-    """Parsuje odpowiedź modelu; przy błędzie zwraca surowy tekst jako podsumowanie."""
+    """Parsuje odpowiedź modelu; dla uciętego JSON odzyskuje dostępne pola."""
     surowa = _tekst(tresc)
     dane = _wyciagnij_json(surowa) if surowa else None
+    if dane is None and surowa:
+        dane = _odzyskaj_z_uszkodzonego_json(surowa)
     if dane is None:
         return {
             "ocena": OCENA_NIEZNANA,
-            "podsumowanie": _przytnij(surowa, 1500) or "Brak odpowiedzi modelu.",
-            "rozbieznosci": [],
-            "braki_i_ryzyka": [],
-            "wnioski": [],
+            "podsumowanie": _przytnij(surowa, 400) or "Brak odpowiedzi modelu.",
+            "watpliwosci": [],
+            "braki_danych": [],
         }
     return normalizuj_odpowiedz(dane)
 
