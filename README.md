@@ -180,6 +180,10 @@ Dla wdrożenia na Streamlit Cloud sekret ustawia się w panelu aplikacji
 - Wysyłane są wyłącznie dane ustrukturyzowane: daty, zaznaczone etapy, kwalifikacje
   i wynik algorytmu (statusy, terminy, podstawy prawne, założenia, ostrzeżenia) —
   bez danych osobowych.
+- **Zakres oceny:** AI porównuje termin i status z danymi i regułami użytymi
+  przez kalkulator. Dla roszczeń umownych otrzymuje zastosowaną datę początkową,
+  liczbę lat i informację o regule końca roku. Dodatkowe dane wskazuje tylko,
+  gdy ich brak może zmienić ocenę. Surowa zawartość pola wpłat pozostaje w sesji.
 - **Powiązanie z formularzem:** ocena AI jest powiązana ze snapshotem formularza
   z momentu kliknięcia „Sprawdź sprawę”. Po zmianie dowolnego pola wpływającego na
   analizę poprzednia ocena znika, wywołanie API jest zablokowane i wyświetla się
@@ -205,7 +209,7 @@ Dla wdrożenia na Streamlit Cloud sekret ustawia się w panelu aplikacji
     i 0,80 USD / 1M tokenów wyjścia,
   - odpowiedź modelu jest ograniczona do `max_tokens = 2500`, a rozumowanie jest
     wyłączone (`reasoning.effort = "none"`); obowiązuje też zwięzły schemat
-    (podsumowanie ≤ 2 zdania, maks. 3 wątpliwości z artykułem, maks. 3 braki danych),
+    (podsumowanie ≤ 2 zdania i maks. 2 punkty w każdej liście),
   - wynik dla tych samych danych i modelu jest cache'owany w sesji (ponowne
     sprawdzenie nie generuje kosztu),
   - w interfejsie widać liczbę pozostałych prób na dziś oraz — gdy OpenRouter

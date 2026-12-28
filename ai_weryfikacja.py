@@ -35,7 +35,7 @@ REQUEST_TIMEOUT = 60
 # Globalny limit prób API (dobowy, Europe/Warsaw) — patrz ai_limity.py.
 MAX_DLUGOSC_POZYCJI = 240
 MAX_DLUGOSC_PODSUMOWANIA = 300
-MAX_POZYCJI_LISTY = 3
+MAX_POZYCJI_LISTY = 2
 
 # Limit całego wejścia (prompt systemowy + dane sprawy). Szacunek bez
 # tokenizatora modelu: 1 token ≈ maks. 3 znaki (konserwatywnie dla polskiego
@@ -83,33 +83,41 @@ _ALIASY_OCEN = {
     "niewystarczające dane": OCENA_BRAK_DANYCH,
 }
 
-SYSTEM_PROMPT = """Jesteś asystentem kontroli jakości w polskim kalkulatorze \
-przedawnienia roszczeń i karalności. Otrzymasz dane wejściowe oraz wynik \
-deterministycznego algorytmu w formacie JSON.
+SYSTEM_PROMPT = """Sprawdzasz rachunek terminu i statusu w polskim kalkulatorze przedawnienia.
+Oceń wynik dla podanych danych i założeń. Nie rozstrzygaj całej sprawy prawnej.
 
-Odpowiadaj ZWIĘŹLE, KONKRETNIE i po polsku. Nie streszczaj całego wyniku ani \
-danych wejściowych, nie powtarzaj tych samych informacji, nie pisz ogólników.
-Twoim zadaniem jest niezależna weryfikacja poprawności wyniku algorytmu:
-1. Sprawdź termin, status i podstawę prawną (uwzględnij wpłaty/uznania długu, \
-egzekucję, tytuł wykonawczy, przepisy przejściowe).
-2. Wypisz wyłącznie realne wątpliwości — każdą wskaż z konkretnym artykułem \
-(np. "Art. 291 § 2 k.p.", "Art. 118 § 1 k.c.") i krótkim opisem problemu.
-3. Jeśli wynik jest poprawny, użyj oceny "zgodny" i zostaw puste listy.
-4. Jeśli brakuje danych lub nie masz pewności, użyj "do_weryfikacji" albo \
-"brak_danych" i krótko wskaż czego brakuje. Nie wymyślaj przepisów, faktów ani dat.
-5. Nie udzielaj porady prawnej ani rekomendacji dla konkretnej sprawy.
-6. Limity długości: podsumowanie maks. 2 zdania (do 250 znaków); maks. 3 \
-wątpliwości; maks. 3 braki danych; każdy punkt do 160 znaków.
-7. Zwróć WYŁĄCZNIE poprawny JSON (bez markdown i komentarzy) o strukturze:
+1. Gdy wynik zawiera parametry_terminu, odczytaj datę początkową, liczbę lat
+   i flagę końca roku. Dodaj wskazany okres, a jeśli flaga jest prawdziwa,
+   sprawdź przesunięcie terminu na 31 grudnia otrzymanego roku. Po zdarzeniach
+   używaj daty początkowej wyniku, która może się różnić od pierwotnej wymagalności.
+   W innych przypadkach oprzyj kontrolę na podstawie i założeniach danego wyniku.
+2. Daty są w formacie RRRR-MM-DD. Porównuj daty w tej kolejności: rok, miesiąc,
+   dzień. Pole poczatek_po_dacie_oceny opisuje już porównanie początku z datą oceny.
+   Przykład: 2026-05-10 jest przed 2026-05-28. Dodanie 3 lat daje 2029-05-10,
+   a z regułą końca roku termin to 2029-12-31. Taki wynik ma ocenę "zgodny".
+   Gdyby kalkulator podał 2029-05-10 mimo użycia końca roku, wskaż różnicę
+   między datą z kalkulatora a oczekiwaną datą 2029-12-31.
+3. Podaną datę wymagalności traktuj jako założenie. Nie żądaj potwierdzenia jej
+   wyciągiem ani wypowiedzeniem i nie żądaj salda lub rozbicia zadłużenia, gdy te
+   dane nie zmieniają sprawdzanego rachunku. Pusta lista zdarzeń lub liczba 0
+   oznacza, że nie zgłoszono zdarzeń. Nie zakładaj pominiętych wpłat, uznań długu
+   ani postępowań i nie wpisuj ich jako braków tylko dlatego, że mogły wystąpić.
+4. Jeśli rachunek i status się zgadzają, wybierz "zgodny", podaj jedno zdanie
+   z datą i regułą oraz zostaw obie listy puste. Przy "rozbieznosc" opisz krok,
+   odczytany wynik i oczekiwaną wartość. "Do_weryfikacji" lub "brak_danych"
+   stosuj tylko przy konkretnej niejasności, która może zmienić sprawdzany
+   termin lub status. Wskaż jak, bez przypuszczeń i powtarzania tego samego
+   punktu w dwóch listach. Nie wymyślaj przepisów, faktów ani dat.
+
+Pisz po polsku, maksymalnie 2 zdania podsumowania i do 2 punktów w każdej
+liście. Zwróć wyłącznie poprawny JSON:
 {
   "ocena": "zgodny" | "do_weryfikacji" | "rozbieznosc" | "brak_danych",
-  "podsumowanie": "maks. 2 zdania",
-  "watpliwosci": [
-    {"artykul": "Art. ...", "problem": "maks. 1 zdanie"}
-  ],
-  "braki_danych": ["krótki brak lub ryzyko"]
+  "podsumowanie": "krótkie podsumowanie",
+  "watpliwosci": [{"artykul": "podstawa sprawdzanego kroku", "problem": "konkretna różnica"}],
+  "braki_danych": ["konkretny brak i jego wpływ"]
 }
-Puste listy zapisuj jako [].
+Puste listy zapisuj jako []. Nie udzielaj porady prawnej.
 """
 
 
@@ -160,6 +168,7 @@ def serializuj_wynik_obliczenia(wynik: Any) -> dict[str, Any]:
         "zalozenia": [_tekst(z) for z in (getattr(wynik, "zalozenia", None) or []) if _tekst(z)],
         "ostrzezenia": [_tekst(o) for o in (getattr(wynik, "ostrzezenia", None) or []) if _tekst(o)],
         "orientacyjny": bool(getattr(wynik, "orientacyjny", False)),
+        "parametry_terminu": _oczysc(getattr(wynik, "parametry_terminu", {})),
     }
 
 
@@ -310,6 +319,11 @@ def zwaliduj_i_znormalizuj_odpowiedz(dane: Any) -> dict[str, Any]:
         if not isinstance(pozycja, str) or not pozycja.strip():
             raise _bledna_struktura("element braki_danych nie jest niepustym tekstem")
         braki.append(_przytnij(pozycja, MAX_DLUGOSC_POZYCJI))
+
+    if ocena == OCENA_ZGODNY and (watpliwosci or braki):
+        raise _bledna_struktura("ocena zgodny zawiera zastrzeżenia")
+    if ocena == OCENA_ROZBIEZNOSC and not watpliwosci:
+        raise _bledna_struktura("ocena rozbieżności bez wskazania konkretnego punktu")
 
     return {
         "ocena": ocena,

@@ -24,6 +24,8 @@ from ai_weryfikacja import (
     zbuduj_payload_ai,
 )
 
+from obliczenia import LATA_UMOWNE, analiza_cywilna
+
 POPRAWNA_ODPOWIEDZ = json.dumps(
     {
         "ocena": "do_weryfikacji",
@@ -303,3 +305,58 @@ def test_przeprowadz_weryfikacje_wyczerpany_limit_nie_wywoluje_api(tmp_path, mon
     with pytest.raises(BladWeryfikacjiAI, match="limit"):
         przeprowadz_weryfikacje(_payload(), "sk-test", "test/model", licznik)
     assert wywolania["n"] == 0
+
+
+
+@pytest.mark.parametrize(
+    ("wyrok", "poczatek", "lata", "koniec_roku", "termin"),
+    [
+        (None, "2026-12-10", 3, True, "2029-12-31"),
+        (date(2026, 12, 15), "2026-12-15", 6, False, "2032-12-15"),
+    ],
+)
+def test_ai_otrzymuje_parametry_faktycznie_uzyte_do_wyliczenia_terminu(
+    wyrok, poczatek, lata, koniec_roku, termin
+):
+    ocena = date(2026, 12, 28)
+    analiza = analiza_cywilna(
+        date(2026, 1, 1), date(2026, 12, 10), [], wyrok, None, None,
+        LATA_UMOWNE, "Art. 118 k.c.", ocena,
+    )
+    sekcja = serializuj_analize("Roszczenie / tytuł wykonawczy", analiza)
+    payload = zbuduj_payload_ai({"typ_sprawy": "Klient – karta kredytowa"}, [sekcja], ocena)
+    wynik = payload["wynik_algorytmu"]["obszary"][0]["wyniki"][0]
+
+    assert payload["data_oceny"] == "2026-12-28"
+    assert wynik["termin"] == termin
+    assert wynik["parametry_terminu"] == {
+        "data_poczatkowa": poczatek,
+        "okres_lat": lata,
+        "regula_konca_roku": koniec_roku,
+        "poczatek_po_dacie_oceny": False,
+    }
+
+
+def test_ocena_ai_zalezy_od_spojnosci_werdyktu_i_uwag():
+    tresc = {
+        "ocena": "zgodny",
+        "podsumowanie": "Sprawdzenie rachunku terminu.",
+        "watpliwosci": [
+            {
+                "artykul": "Art. 118 k.c.",
+                "problem": "Po zastosowaniu końca roku powinno być 31.12.2029 zamiast 10.12.2029.",
+            }
+        ],
+        "braki_danych": [],
+    }
+    with pytest.raises(BladWeryfikacjiAI, match="ocena zgodny zawiera zastrzeżenia"):
+        parsuj_odpowiedz(json.dumps(tresc))
+
+    tresc["ocena"] = "rozbieznosc"
+    wynik = parsuj_odpowiedz(json.dumps(tresc))
+    assert wynik["ocena"] == "rozbieznosc"
+    assert wynik["watpliwosci"] == tresc["watpliwosci"]
+
+    tresc["watpliwosci"] = []
+    with pytest.raises(BladWeryfikacjiAI, match="bez wskazania konkretnego punktu"):
+        parsuj_odpowiedz(json.dumps(tresc))

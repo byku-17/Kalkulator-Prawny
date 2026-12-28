@@ -339,7 +339,7 @@ def _pokaz_ai_wynik(rezultat: dict) -> None:
     ocena = wynik.get("ocena")
     podsumowanie = wynik.get("podsumowanie", "")
     if ocena == "zgodny":
-        st.success(f"✅ **AI — zgodny:** {podsumowanie}")
+        st.success(f"✅ **AI — nie wykryto rozbieżności w obliczeniu:** {podsumowanie}")
     elif ocena == "rozbieznosc":
         st.error(f"❌ **AI — rozbieżność:** {podsumowanie}")
     elif ocena == "brak_danych":
@@ -625,7 +625,11 @@ if st.button("Sprawdź sprawę", type="primary", key="btn_sprawdz"):
             opcja_zat["auto_podstawa"], opcja_zat["wyjatek_podstawa"],
         )
 
-    dane_wejsciowe = {**snapshot_biezacy, "ostrzezenia_walidacji": ostrzezenia}
+    dane_wejsciowe = {
+        klucz: wartosc for klucz, wartosc in snapshot_biezacy.items() if klucz != "wplaty_surowy_tekst"
+    }
+    dane_wejsciowe["liczba_wplat_uznan_dlugu"] = len(wpłaty)
+    dane_wejsciowe["ostrzezenia_walidacji"] = ostrzezenia
 
     st.session_state["wynik_analizy"] = {
         "data_oceny": data_oceny,

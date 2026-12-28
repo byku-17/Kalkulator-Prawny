@@ -51,6 +51,7 @@ class WynikObliczenia:
     zalozenia: list[str] = field(default_factory=list)
     ostrzezenia: list[str] = field(default_factory=list)
     orientacyjny: bool = False
+    parametry_terminu: dict[str, date | int | bool] = field(default_factory=dict)
 
     def __lt__(self, other):
         return self.termin < other.termin
@@ -355,7 +356,13 @@ def analiza_cywilna(
         podstawa_prawna=aktualna_podstawa,
         zalozenia=wynik.zalozenia.copy(),
         ostrzezenia=[komunikacja] + wynik.ostrzezenia,
-        orientacyjny=False
+        orientacyjny=False,
+        parametry_terminu={
+            "data_poczatkowa": aktualny_start,
+            "okres_lat": aktualne_lata,
+            "regula_konca_roku": stosowac_koniec_roku,
+            "poczatek_po_dacie_oceny": aktualny_start > data_oceny,
+        },
     ))
 
     return wynik

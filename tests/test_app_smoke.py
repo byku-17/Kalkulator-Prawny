@@ -108,9 +108,14 @@ def test_weryfikacja_ai_cache_i_globalny_limit(app_klient, tmp_path, monkeypatch
     )
 
     tresc = _json.dumps(
-        {"ocena": "zgodny", "podsumowanie": "Wynik poprawny.", "watpliwosci": [], "braki_danych": []}
+        {
+            "ocena": "zgodny",
+            "podsumowanie": "Termin 31.12.2028 wynika z daty wymagalności i reguły końca roku.",
+            "watpliwosci": [],
+            "braki_danych": [],
+        }
     )
-    wywolania = {"n": 0}
+    wywolania = []
 
     class _FakeResponse:
         status_code = 200
@@ -124,22 +129,36 @@ def test_weryfikacja_ai_cache_i_globalny_limit(app_klient, tmp_path, monkeypatch
             }
 
     def fake_post(*args, **kwargs):
-        wywolania["n"] += 1
+        wywolania.append(kwargs["json"]["messages"][1]["content"])
         return _FakeResponse()
 
     monkeypatch.setattr(ai_weryfikacja.requests, "post", fake_post)
     try:
-        _ustaw_klienta(at, date(2024, 5, 5))
+        _ustaw_klienta(at, date(2025, 12, 12))
+        at.radio(key="typ_sprawy").set_value("Klient – karta kredytowa").run()
+        at.text_area[0].set_value("testowy niepoprawny wpis").run()
         at.button(key="btn_sprawdz").click().run()
         at.button(key="btn_ai_weryfikuj").click().run()
         assert not at.exception
-        assert wywolania["n"] == 1
-        assert any("AI — zgodny" in m.value for m in at.success)
+        assert len(wywolania) == 1
+        tresc_zapytania = wywolania[0]
+        dane = _json.loads(tresc_zapytania.split("\n", 1)[1])
+        assert dane["dane_wejsciowe"]["liczba_wplat_uznan_dlugu"] == 0
+        assert "testowy niepoprawny wpis" not in tresc_zapytania
+        wynik = dane["wynik_algorytmu"]["obszary"][0]["wyniki"][0]
+        assert wynik["termin"] == "2028-12-31"
+        assert wynik["parametry_terminu"] == {
+            "data_poczatkowa": "2025-12-12",
+            "okres_lat": 3,
+            "regula_konca_roku": True,
+            "poczatek_po_dacie_oceny": False,
+        }
+        assert any("AI — nie wykryto rozbieżności w obliczeniu" in m.value for m in at.success)
 
         # Ponowne przeliczenie tych samych danych korzysta z cache — bez kolejnego wywołania.
         at.button(key="btn_sprawdz").click().run()
         assert not at.exception
-        assert wywolania["n"] == 1
+        assert len(wywolania) == 1
         assert any("pamięci sesji" in m.value for m in at.caption)
     finally:
         SECRETS.write_text(backup or f'HASLO_DO_APLIKACJI = "{HASLO_TESTOWE}"\n', encoding="utf-8")
