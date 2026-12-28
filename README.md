@@ -182,8 +182,10 @@ Dla wdrożenia na Streamlit Cloud sekret ustawia się w panelu aplikacji
 - **Koszt i limity:**
   - w panelu OpenRouter (klucze API) ustaw twardy limit miesięczny **1 USD** na kluczu,
   - w aplikacji: maks. **3 weryfikacje na sesję** (`MAX_WERYFIKACJI_NA_SESJE`),
-  - odpowiedź modelu jest ograniczona do `max_tokens = 1600` i zwięzłego schematu
-    (podsumowanie ≤ 2 zdania, maks. 3 wątpliwości z artykułem, maks. 3 braki danych),
+  - odpowiedź modelu jest ograniczona do `max_tokens = 1600`, rozumowanie do
+    `reasoning.effort = "low"` (żeby model nie zużył całego limitu na myślenie)
+    i zwięzłego schematu (podsumowanie ≤ 2 zdania, maks. 3 wątpliwości z artykułem,
+    maks. 3 braki danych),
   - wynik dla tych samych danych jest cache'owany w sesji (ponowne sprawdzenie nie generuje kosztu),
   - domyślny model: `deepseek/deepseek-v4.1-flash` (tani model z rozumowaniem; ok. 0,0003–0,001 USD
     za typową weryfikację). Można go zmienić sekretem `OPENROUTER_MODEL`.
@@ -213,8 +215,8 @@ Zakres testów:
 | `tests/test_validacja.py` | walidacja danych wejściowych | 22 |
 | `tests/test_podstawy.py` | spójność podstaw prawnych (stałe) | 5 |
 | `tests/test_app_smoke.py` | dymny test interfejsu (AppTest) | 4 |
-| `tests/test_ai_weryfikacja.py` | moduł weryfikacji AI (mock OpenRouter) | 12 |
-| **Razem** | | **109** |
+| `tests/test_ai_weryfikacja.py` | moduł weryfikacji AI (mock OpenRouter) | 13 |
+| **Razem** | | **110** |
 
 Lint kodu (Ruff):
 

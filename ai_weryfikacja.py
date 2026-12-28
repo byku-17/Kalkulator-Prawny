@@ -29,6 +29,7 @@ OPENROUTER_HTTP_REFERER = "https://kalkulator-prawny.streamlit.app/"
 DEFAULT_MODEL = "deepseek/deepseek-v4.1-flash"
 
 MAX_TOKENS = 1600
+REASONING_EFFORT = "low"
 REQUEST_TIMEOUT = 60
 MAX_WERYFIKACJI_NA_SESJE = 3
 MAX_DLUGOSC_POZYCJI = 240
@@ -388,6 +389,9 @@ def weryfikuj_przez_ai(
         "messages": zbuduj_messages(payload),
         "temperature": 0.1,
         "max_tokens": max_tokens,
+        # Modele rozumujące (np. domyślny DeepSeek) potrafią zużyć cały limit
+        # max_tokens na rozumowanie i zwrócić puste content. "low" ogranicza ten budżet.
+        "reasoning": {"effort": REASONING_EFFORT},
         "response_format": {"type": "json_object"},
     }
     try:
@@ -404,7 +408,11 @@ def weryfikuj_przez_ai(
 
     try:
         dane = odpowiedz.json()
-        tresc = dane["choices"][0]["message"]["content"]
+        wybor = dane["choices"][0]
+        if not isinstance(wybor, dict):
+            raise TypeError("choice nie jest obiektem")
+        komunikat = wybor.get("message") or {}
+        tresc = komunikat.get("content")
     except (ValueError, KeyError, IndexError, TypeError) as exc:
         raise BladWeryfikacjiAI("Nieprawidłowa struktura odpowiedzi OpenRouter.") from exc
 
@@ -412,9 +420,16 @@ def weryfikuj_przez_ai(
         tresc = "\n".join(
             _tekst(p.get("text")) if isinstance(p, dict) else _tekst(p) for p in tresc
         )
+    tresc = tresc if isinstance(tresc, str) else _tekst(tresc)
+
+    if not tresc.strip() and wybor.get("finish_reason") == "length":
+        raise BladWeryfikacjiAI(
+            "Model wyczerpał limit tokenów na rozumowanie i nie zwrócił odpowiedzi. "
+            "Spróbuj ponownie."
+        )
 
     return {
-        "wynik": parsuj_odpowiedz(tresc if isinstance(tresc, str) else _tekst(tresc)),
+        "wynik": parsuj_odpowiedz(tresc),
         "model": _tekst(dane.get("model")) or wybrany_model,
         "usage": dane.get("usage") if isinstance(dane.get("usage"), dict) else {},
     }
