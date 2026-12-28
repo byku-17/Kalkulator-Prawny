@@ -1,22 +1,39 @@
 """Testy modułu weryfikacji AI (OpenRouter) — bez wywołań sieciowych."""
 
+import json
 from datetime import date
 from types import SimpleNamespace
 
 import pytest
 import requests
 
+from ai_limity import LicznikProbAI
 from ai_weryfikacja import (
     DEFAULT_MODEL,
-    MAX_WERYFIKACJI_NA_SESJE,
+    MAX_TOKENS,
+    MAX_WEJSCIE_TOKENOW,
     OPENROUTER_URL,
     BladWeryfikacjiAI,
     hash_payload,
     parsuj_odpowiedz,
+    przeprowadz_weryfikacje,
     serializuj_analize,
     serializuj_wynik_obliczenia,
+    szacuj_tokeny_wejscia,
     weryfikuj_przez_ai,
     zbuduj_payload_ai,
+)
+
+POPRAWNA_ODPOWIEDZ = json.dumps(
+    {
+        "ocena": "do_weryfikacji",
+        "podsumowanie": "Termin wymaga sprawdzenia reguły końca roku.",
+        "watpliwosci": [
+            {"artykul": "Art. 118 § 1 k.c.", "problem": "Sporna reguła końca roku."}
+        ],
+        "braki_danych": ["Brak informacji o egzekucji"],
+    },
+    ensure_ascii=False,
 )
 
 
@@ -32,102 +49,10 @@ def _przyklad_wyniku():
     )
 
 
-def test_serializacja_wyniku_i_analizy():
-    wynik = _przyklad_wyniku()
-    dane = serializuj_wynik_obliczenia(wynik)
-    assert dane["termin"] == "2026-12-31"
-    assert dane["status"] == "OK"
-    assert dane["zalozenia"] == ["Brak wpłat"]
-
-    analiza = SimpleNamespace(wyniki=[wynik], ostrzezenia=["Uwaga"], nieobslugiwane=[])
-    sekcja = serializuj_analize("Roszczenie", analiza)
-    assert sekcja["obszar"] == "Roszczenie"
-    assert len(sekcja["wyniki"]) == 1
-    assert sekcja["ostrzezenia"] == ["Uwaga"]
-    assert "nieobslugiwane" not in sekcja
-
-
-def test_payload_usuwa_puste_pola_i_serializuje_daty():
-    payload = zbuduj_payload_ai(
-        {"typ_sprawy": "Klient", "data": date(2023, 1, 1), "puste": None, "lista": []},
-        [{"obszar": "Test", "wyniki": []}],
-        date(2026, 12, 28),
+def _payload():
+    return zbuduj_payload_ai(
+        {"typ_sprawy": "Klient"}, [{"obszar": "Test", "wyniki": []}], date(2026, 12, 28)
     )
-    assert payload["data_oceny"] == "2026-12-28"
-    assert payload["dane_wejsciowe"]["data"] == "2023-01-01"
-    assert "puste" not in payload["dane_wejsciowe"]
-    assert "lista" not in payload["dane_wejsciowe"]
-
-
-def test_hash_payload_stabilny_niezalezny_od_kolejnosci_kluczy():
-    a = {"b": 1, "a": [1, 2], "c": {"y": 2, "x": 1}}
-    b = {"c": {"x": 1, "y": 2}, "a": [1, 2], "b": 1}
-    assert hash_payload(a) == hash_payload(b)
-    assert hash_payload(a) != hash_payload({"b": 2, "a": [1, 2], "c": {"y": 2, "x": 1}})
-
-
-def test_parsowanie_poprawnego_json_w_bloku_markdown():
-    tresc = """```json
-    {
-      "ocena": "OK",
-      "podsumowanie": "Termin wygląda poprawnie.",
-      "watpliwosci": [
-        {"artykul": "Art. 118 § 1 k.c.", "problem": "Sporna reguła końca roku."}
-      ],
-      "braki_danych": ["Brak informacji o egzekucji"]
-    }
-    ```"""
-    wynik = parsuj_odpowiedz(tresc)
-    assert wynik["ocena"] == "zgodny"
-    assert wynik["podsumowanie"] == "Termin wygląda poprawnie."
-    assert wynik["watpliwosci"] == [
-        {"artykul": "Art. 118 § 1 k.c.", "problem": "Sporna reguła końca roku."}
-    ]
-    assert wynik["braki_danych"] == ["Brak informacji o egzekucji"]
-
-
-def test_parsowanie_json_z_dodatkowym_tekstem_i_aliasami_ocen():
-    wynik = parsuj_odpowiedz('Oto wynik: {"ocena": "błąd", "podsumowanie": "Zły termin"} koniec')
-    assert wynik["ocena"] == "rozbieznosc"
-    assert wynik["watpliwosci"] == []
-
-    wynik2 = parsuj_odpowiedz('{"ocena": "brak danych", "podsumowanie": "Brak daty"}')
-    assert wynik2["ocena"] == "brak_danych"
-
-    wynik3 = parsuj_odpowiedz(
-        '{"ocena": "do_weryfikacji", "podsumowanie": "Sprawdź", '
-        '"rozbieznosci": ["Art. 291 § 2 k.p. — mieszanie terminów"], '
-        '"braki_i_ryzyka": ["Brak daty umowy"]}'
-    )
-    assert wynik3["ocena"] == "do_weryfikacji"
-    assert wynik3["watpliwosci"][0]["problem"].startswith("Art. 291 § 2 k.p.")
-    assert wynik3["braki_danych"] == ["Brak daty umowy"]
-
-
-def test_parsowanie_uszkodzonego_json_odzyskuje_pola():
-    ucieta = (
-        '{"ocena": "do_weryfikacji", "podsumowanie": "Termin wymaga sprawdzenia.", '
-        '"watpliwosci": [{"artykul": "Art. 291 § 2 k.p.", "problem": "Mieszanie terminów."}, '
-        '{"artykul": "Art. 118 § 1 k.c.", "problem": "Reguła końca roku."}, '
-        '{"artykul": "Art. 442¹ k.c.", "problem": "Ucięty wpis bez klauzuli'
-    )
-    wynik = parsuj_odpowiedz(ucieta)
-    assert wynik["ocena"] == "do_weryfikacji"
-    assert wynik["podsumowanie"] == "Termin wymaga sprawdzenia."
-    assert len(wynik["watpliwosci"]) == 2
-    assert wynik["watpliwosci"][0]["artykul"] == "Art. 291 § 2 k.p."
-
-
-def test_parsowanie_tekstu_bez_jsona_nie_wybucha():
-    wynik = parsuj_odpowiedz("Model nie zwrócił JSON-a, tylko tekst.")
-    assert wynik["ocena"] == "nieznana"
-    assert "Model nie zwrócił" in wynik["podsumowanie"]
-    assert wynik["watpliwosci"] == []
-    assert wynik["braki_danych"] == []
-
-    pusty = parsuj_odpowiedz("")
-    assert pusty["ocena"] == "nieznana"
-    assert pusty["podsumowanie"] == "Brak odpowiedzi modelu."
 
 
 class _FakeResponse:
@@ -142,95 +67,239 @@ class _FakeResponse:
         return self._payload
 
 
+def _odpowiedz_api(tresc=POPRAWNA_ODPOWIEDZ, finish_reason="stop", usage=None):
+    return _FakeResponse(
+        200,
+        {
+            "model": "test/model",
+            "choices": [{"finish_reason": finish_reason, "message": {"content": tresc}}],
+            "usage": usage or {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15, "cost": 0.001},
+        },
+    )
+
+
+def test_serializacja_wyniku_i_analizy():
+    wynik = _przyklad_wyniku()
+    dane = serializuj_wynik_obliczenia(wynik)
+    assert dane["termin"] == "2026-12-31"
+    assert dane["status"] == "OK"
+
+    analiza = SimpleNamespace(wyniki=[wynik], ostrzezenia=["Uwaga"], nieobslugiwane=[])
+    sekcja = serializuj_analize("Roszczenie", analiza)
+    assert sekcja["obszar"] == "Roszczenie"
+    assert sekcja["ostrzezenia"] == ["Uwaga"]
+    assert "nieobslugiwane" not in sekcja
+
+
+def test_payload_usuwa_puste_pola_i_serializuje_daty():
+    payload = zbuduj_payload_ai(
+        {"typ_sprawy": "Klient", "data": date(2023, 1, 1), "puste": None, "lista": []},
+        [{"obszar": "Test", "wyniki": []}],
+        date(2026, 12, 28),
+    )
+    assert payload["data_oceny"] == "2026-12-28"
+    assert payload["dane_wejsciowe"]["data"] == "2023-01-01"
+    assert "puste" not in payload["dane_wejsciowe"]
+
+
+def test_hash_payload_stabilny_niezalezny_od_kolejnosci_kluczy():
+    assert hash_payload({"b": 1, "a": [1, 2]}) == hash_payload({"a": [1, 2], "b": 1})
+    assert hash_payload({"a": 1}) != hash_payload({"a": 2})
+
+
+def test_parsowanie_poprawnej_odpowiedzi():
+    wynik = parsuj_odpowiedz(POPRAWNA_ODPOWIEDZ)
+    assert wynik["ocena"] == "do_weryfikacji"
+    assert wynik["watpliwosci"] == [
+        {"artykul": "Art. 118 § 1 k.c.", "problem": "Sporna reguła końca roku."}
+    ]
+    assert wynik["braki_danych"] == ["Brak informacji o egzekucji"]
+
+    wynik_alias = parsuj_odpowiedz(
+        '{"ocena": "OK", "podsumowanie": "Poprawnie.", "watpliwosci": [], "braki_danych": []}'
+    )
+    assert wynik_alias["ocena"] == "zgodny"
+
+    w_bloku = parsuj_odpowiedz("```json\n" + POPRAWNA_ODPOWIEDZ + "\n```")
+    assert w_bloku["ocena"] == "do_weryfikacji"
+
+
+@pytest.mark.parametrize(
+    "tresc",
+    [
+        "",
+        "   ",
+        '{"ocena": "zgodny", "podsumowanie": "OK", "watpliwosci": [',  # ucięty JSON
+        "sama proza bez JSON-a",
+        "{}",  # brak wymaganych pól
+        '{"ocena": "nieznana", "podsumowanie": "x", "watpliwosci": [], "braki_danych": []}',
+        '{"ocena": "zgodny", "podsumowanie": "  ", "watpliwosci": [], "braki_danych": []}',
+        '{"ocena": "zgodny", "podsumowanie": "x", "watpliwosci": "brak", "braki_danych": []}',
+        '{"ocena": "zgodny", "podsumowanie": "x", "watpliwosci": ["tekst"], "braki_danych": []}',
+        '{"ocena": "zgodny", "podsumowanie": "x", "watpliwosci": [{"problem": "p"}], "braki_danych": []}',
+        '{"ocena": "zgodny", "podsumowanie": "x", "watpliwosci": [], "braki_danych": "brak"}',
+        '{"ocena": "zgodny", "podsumowanie": "x", "watpliwosci": [], "braki_danych": [42]}',
+        '{"ocena": "zgodny", "podsumowanie": "x", "watpliwosci": [], "braki_danych": ""}',
+    ],
+)
+def test_parsowanie_odrzuca_niepoprawne_odpowiedzi(tresc):
+    with pytest.raises(BladWeryfikacjiAI):
+        parsuj_odpowiedz(tresc)
+
+
 def test_weryfikuj_przez_ai_wysyla_poprawny_request(monkeypatch):
     przechwycone = {}
 
     def fake_post(url, headers=None, json=None, timeout=None):
         przechwycone.update(url=url, headers=headers, json=json, timeout=timeout)
-        return _FakeResponse(
-            200,
-            {
-                "model": "test/model",
-                "choices": [
-                    {"message": {"content": '{"ocena": "zgodny", "podsumowanie": "OK"}'}}
-                ],
-                "usage": {"total_tokens": 123},
-            },
-        )
+        return _odpowiedz_api()
 
     monkeypatch.setattr("ai_weryfikacja.requests.post", fake_post)
-    payload = zbuduj_payload_ai({"typ_sprawy": "Klient"}, [{"obszar": "Test", "wyniki": []}], date(2026, 12, 28))
-    rezultat = weryfikuj_przez_ai(payload, "sk-test", model="test/model")
+    rezultat = weryfikuj_przez_ai(_payload(), "sk-test", model="test/model")
 
     assert przechwycone["url"] == OPENROUTER_URL
     assert przechwycone["headers"]["Authorization"] == "Bearer sk-test"
-    assert przechwycone["headers"]["HTTP-Referer"] == "https://kalkulator-prawny.streamlit.app/"
     assert przechwycone["json"]["model"] == "test/model"
-    assert przechwycone["json"]["max_tokens"] > 0
+    assert przechwycone["json"]["max_tokens"] == MAX_TOKENS == 2500
     assert przechwycone["json"]["reasoning"] == {"effort": "none"}
-    assert przechwycone["json"]["messages"][0]["role"] == "system"
-    assert "2026-12-28" in przechwycone["json"]["messages"][1]["content"]
-    assert rezultat["wynik"]["ocena"] == "zgodny"
-    assert rezultat["model"] == "test/model"
-    assert rezultat["usage"]["total_tokens"] == 123
+    assert przechwycone["json"]["provider"]["max_price"] == {"prompt": 0.20, "completion": 0.80}
+    assert rezultat["wynik"]["ocena"] == "do_weryfikacji"
+    assert rezultat["usage"]["cost"] == 0.001
 
 
 def test_weryfikuj_przez_ai_domyslny_model_i_brak_klucza(monkeypatch):
     with pytest.raises(BladWeryfikacjiAI):
-        weryfikuj_przez_ai({}, "")
+        weryfikuj_przez_ai(_payload(), "")
 
     def fake_post(url, headers=None, json=None, timeout=None):
         assert json["model"] == DEFAULT_MODEL
-        return _FakeResponse(200, {"choices": [{"message": {"content": "{}"}}]})
+        return _odpowiedz_api()
 
     monkeypatch.setattr("ai_weryfikacja.requests.post", fake_post)
-    rezultat = weryfikuj_przez_ai({}, "sk-test")
-    assert rezultat["wynik"]["ocena"] == "nieznana"
+    assert weryfikuj_przez_ai(_payload(), "sk-test")["wynik"]["ocena"] == "do_weryfikacji"
 
 
-def test_weryfikuj_przez_ai_obsluguje_bledy_http_i_sieci(monkeypatch):
+def test_weryfikuj_przez_ai_bledy_http_i_sieci(monkeypatch):
     monkeypatch.setattr(
         "ai_weryfikacja.requests.post",
-        lambda *a, **k: _FakeResponse(429, text="rate limit"),
+        lambda *a, **k: _FakeResponse(401, text="Unauthorized"),
     )
-    with pytest.raises(BladWeryfikacjiAI, match="429"):
-        weryfikuj_przez_ai({}, "sk-test")
+    with pytest.raises(BladWeryfikacjiAI, match="401"):
+        weryfikuj_przez_ai(_payload(), "sk-test")
 
     def wyjatek(*a, **k):
         raise requests.Timeout("timeout")
 
     monkeypatch.setattr("ai_weryfikacja.requests.post", wyjatek)
     with pytest.raises(BladWeryfikacjiAI, match="Błąd połączenia"):
-        weryfikuj_przez_ai({}, "sk-test")
+        weryfikuj_przez_ai(_payload(), "sk-test")
 
 
-def test_weryfikuj_przez_ai_zla_struktura_odpowiedzi(monkeypatch):
-    monkeypatch.setattr(
-        "ai_weryfikacja.requests.post",
-        lambda *a, **k: _FakeResponse(200, {"choices": []}),
-    )
-    with pytest.raises(BladWeryfikacjiAI, match="Nieprawidłowa struktura"):
-        weryfikuj_przez_ai({}, "sk-test")
-
-
-def test_weryfikuj_przez_ai_pusta_odpowiedz_przy_limicie_tokenow(monkeypatch):
+def test_weryfikuj_przez_ai_error_w_http_200(monkeypatch):
     monkeypatch.setattr(
         "ai_weryfikacja.requests.post",
         lambda *a, **k: _FakeResponse(
-            200,
-            {
-                "choices": [
-                    {
-                        "finish_reason": "length",
-                        "message": {"content": "", "reasoning": "długie rozumowanie"},
-                    }
-                ]
-            },
+            200, {"error": {"message": "provider failed"}, "choices": [{"message": {"content": POPRAWNA_ODPOWIEDZ}}]}
         ),
     )
-    with pytest.raises(BladWeryfikacjiAI, match="wyczerpał limit tokenów"):
-        weryfikuj_przez_ai({}, "sk-test")
+    with pytest.raises(BladWeryfikacjiAI, match="provider failed"):
+        weryfikuj_przez_ai(_payload(), "sk-test")
 
 
-def test_limit_sesji_jest_dodatni():
-    assert MAX_WERYFIKACJI_NA_SESJE == 3
+@pytest.mark.parametrize("finish_reason", ["length", "error"])
+def test_weryfikuj_przez_ai_finish_reason_odrzuca(monkeypatch, finish_reason):
+    monkeypatch.setattr(
+        "ai_weryfikacja.requests.post",
+        lambda *a, **k: _odpowiedz_api(finish_reason=finish_reason),
+    )
+    with pytest.raises(BladWeryfikacjiAI):
+        weryfikuj_przez_ai(_payload(), "sk-test")
+
+
+def test_weryfikuj_przez_ai_pusta_tresc_odrzuca(monkeypatch):
+    monkeypatch.setattr(
+        "ai_weryfikacja.requests.post",
+        lambda *a, **k: _odpowiedz_api(tresc=""),
+    )
+    with pytest.raises(BladWeryfikacjiAI, match="pustą"):
+        weryfikuj_przez_ai(_payload(), "sk-test")
+
+
+def test_za_duze_wejscie_odrzucane_przed_wywolaniem(monkeypatch):
+    wywolania = {"n": 0}
+
+    def fake_post(*a, **k):
+        wywolania["n"] += 1
+        return _odpowiedz_api()
+
+    monkeypatch.setattr("ai_weryfikacja.requests.post", fake_post)
+    duzy = _payload()
+    duzy["dane_wejsciowe"]["tekst"] = "x" * 20000
+    assert szacuj_tokeny_wejscia(duzy) > MAX_WEJSCIE_TOKENOW == 4000
+    with pytest.raises(BladWeryfikacjiAI, match="zbyt duże"):
+        weryfikuj_przez_ai(duzy, "sk-test")
+    assert wywolania["n"] == 0
+
+
+def test_przeprowadz_weryfikacje_rezerwuje_i_zapisuje_diagnostyke(tmp_path, monkeypatch):
+    monkeypatch.setattr("ai_weryfikacja.requests.post", lambda *a, **k: _odpowiedz_api())
+    licznik = LicznikProbAI(tmp_path / "limit.db")
+    rezultat = przeprowadz_weryfikacje(_payload(), "sk-test", "test/model", licznik)
+    assert rezultat["wynik"]["ocena"] == "do_weryfikacji"
+    assert rezultat["pozostalo_prob"] == 9
+    assert licznik.wykorzystane() == 1
+
+    import sqlite3
+
+    polaczenie = sqlite3.connect(str(tmp_path / "limit.db"))
+    try:
+        wiersz = polaczenie.execute("SELECT status, koszt FROM diagnostyka_ai").fetchone()
+    finally:
+        polaczenie.close()
+    assert wiersz == ("ok", 0.001)
+
+
+def test_przeprowadz_weryfikacje_liczy_nieudane_proby_i_umożliwia_ponowienie(tmp_path, monkeypatch):
+    licznik = LicznikProbAI(tmp_path / "limit.db")
+    monkeypatch.setattr("ai_weryfikacja.requests.post", lambda *a, **k: _odpowiedz_api(tresc=""))
+    with pytest.raises(BladWeryfikacjiAI):
+        przeprowadz_weryfikacje(_payload(), "sk-test", "test/model", licznik)
+    assert licznik.wykorzystane() == 1
+
+    monkeypatch.setattr("ai_weryfikacja.requests.post", lambda *a, **k: _odpowiedz_api())
+    rezultat = przeprowadz_weryfikacje(_payload(), "sk-test", "test/model", licznik)
+    assert rezultat["wynik"]["ocena"] == "do_weryfikacji"
+    assert licznik.wykorzystane() == 2
+    assert rezultat["pozostalo_prob"] == 8
+
+
+def test_przeprowadz_weryfikacje_za_duze_wejscie_nie_zuzywa_proby(tmp_path, monkeypatch):
+    wywolania = {"n": 0}
+
+    def fake_post(*a, **k):
+        wywolania["n"] += 1
+        return _odpowiedz_api()
+
+    monkeypatch.setattr("ai_weryfikacja.requests.post", fake_post)
+    licznik = LicznikProbAI(tmp_path / "limit.db")
+    duzy = _payload()
+    duzy["dane_wejsciowe"]["tekst"] = "x" * 20000
+    with pytest.raises(BladWeryfikacjiAI, match="zbyt duże"):
+        przeprowadz_weryfikacje(duzy, "sk-test", "test/model", licznik)
+    assert licznik.wykorzystane() == 0
+    assert wywolania["n"] == 0
+
+
+def test_przeprowadz_weryfikacje_wyczerpany_limit_nie_wywoluje_api(tmp_path, monkeypatch):
+    wywolania = {"n": 0}
+
+    def fake_post(*a, **k):
+        wywolania["n"] += 1
+        return _odpowiedz_api()
+
+    monkeypatch.setattr("ai_weryfikacja.requests.post", fake_post)
+    licznik = LicznikProbAI(tmp_path / "limit.db", limit=1)
+    assert licznik.zarezerwuj()[0] is True
+    with pytest.raises(BladWeryfikacjiAI, match="limit"):
+        przeprowadz_weryfikacje(_payload(), "sk-test", "test/model", licznik)
+    assert wywolania["n"] == 0

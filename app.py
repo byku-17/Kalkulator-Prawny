@@ -14,13 +14,14 @@ from obliczenia import (
     analiza_zatarcia,
 )
 from walidacja import waliduj_dane
+from ai_limity import LIMIT_PROB_NA_DOBE, LicznikNiedostepny, LicznikProbAI
 from ai_weryfikacja import (
     DEFAULT_MODEL,
-    MAX_WERYFIKACJI_NA_SESJE,
     BladWeryfikacjiAI,
     hash_payload,
+    przeprowadz_weryfikacje,
+    sprawdz_limit_wejscia,
     serializuj_analize,
-    weryfikuj_przez_ai,
     zbuduj_payload_ai,
 )
 
@@ -346,7 +347,7 @@ def _pokaz_ai_wynik(rezultat: dict) -> None:
     elif ocena == "do_weryfikacji":
         st.warning(f"⚠️ **AI — do weryfikacji:** {podsumowanie}")
     else:
-        st.info(f"ℹ️ **AI — brak ustrukturyzowanej oceny:** {podsumowanie}")
+        st.warning(f"⚠️ **AI — niezweryfikowana ocena:** {podsumowanie}")
 
     if wynik.get("watpliwosci"):
         st.markdown("**Wątpliwości (z podstawą prawną):**")
@@ -368,12 +369,19 @@ def _pokaz_ai_wynik(rezultat: dict) -> None:
     szczegoly = f"Model: `{rezultat.get('model', '-')}`"
     if usage.get("total_tokens"):
         szczegoly += f" • tokeny: {usage['total_tokens']}"
+    if usage.get("cost") is not None:
+        try:
+            szczegoly += f" • koszt: {float(usage['cost']):.6f} USD"
+        except (TypeError, ValueError):
+            pass
+    if rezultat.get("pozostalo_prob") is not None:
+        szczegoly += f" • pozostałe próby dziś: {rezultat['pozostalo_prob']}"
     st.caption(
         f"{szczegoly} • AI może się mylić — wynik ma charakter pomocniczy i nie stanowi porady prawnej."
     )
 
 
-def _sekcja_ai(dane_wyniku: dict, sekcje: list[dict]) -> None:
+def _sekcja_ai(dane_wyniku: dict, sekcje: list[dict], snapshot_biezacy: dict) -> None:
     st.divider()
     with st.container(border=True):
         st.markdown("#### 🤖 Weryfikacja AI")
@@ -381,6 +389,13 @@ def _sekcja_ai(dane_wyniku: dict, sekcje: list[dict]) -> None:
             "Opcjonalna kontrola jakości wyniku algorytmu przez model AI (OpenRouter). "
             "Uruchamiana na żądanie; nie zmienia wyniku kalkulatora."
         )
+
+        # Ocena AI jest powiązana ze snapshotem formularza z momentu „Sprawdź sprawę”.
+        zapisany_snapshot = dane_wyniku.get("snapshot_formularza")
+        if zapisany_snapshot is not None and hash_payload(zapisany_snapshot) != hash_payload(snapshot_biezacy):
+            st.warning("Dane się zmieniły. Kliknij ponownie «Sprawdź sprawę»")
+            return
+
         api_key = st.secrets.get("OPENROUTER_API_KEY")
         if not api_key:
             st.info(
@@ -393,35 +408,65 @@ def _sekcja_ai(dane_wyniku: dict, sekcje: list[dict]) -> None:
         payload = zbuduj_payload_ai(
             dane_wyniku["dane_wejsciowe"], sekcje, dane_wyniku["data_oceny"]
         )
-        klucz = hash_payload(payload)
+        klucz = f"{model}:{hash_payload(payload)}"
         cache_ai = st.session_state.setdefault("ai_cache", {})
+
+        sciezka_licznika = st.secrets.get("AI_LIMIT_DB_PATH", "ai_limit.db") or "ai_limit.db"
+        licznik = LicznikProbAI(sciezka_licznika)
+        try:
+            pozostalo = licznik.pozostale_prob()
+        except LicznikNiedostepny:
+            pozostalo = None
 
         if klucz in cache_ai:
             _pokaz_ai_wynik(cache_ai[klucz])
-            st.caption("Wynik z pamięci sesji — ponowne sprawdzenie tych samych danych nie generuje kosztu.")
+            if pozostalo is None:
+                st.caption("Licznik prób AI jest niedostępny — nowe weryfikacje są wstrzymane.")
+            else:
+                st.caption(
+                    f"Wynik z pamięci sesji (bez kosztu) • pozostałe próby dziś: {pozostalo}/{LIMIT_PROB_NA_DOBE}"
+                )
             return
 
-        uzycia = int(st.session_state.get("ai_uzycia", 0))
+        if pozostalo is None:
+            st.error(
+                "Licznik prób AI jest niedostępny — weryfikacje AI są wstrzymane. "
+                "Sprawdź ścieżkę trwałego zapisu (`AI_LIMIT_DB_PATH`)."
+            )
+            return
+
         st.caption(
-            f"Model: `{model}` • limit: {MAX_WERYFIKACJI_NA_SESJE} weryfikacje na sesję."
+            f"Model: `{model}` • pozostałe próby dziś: {pozostalo}/{LIMIT_PROB_NA_DOBE} "
+            "(limit globalny, Europe/Warsaw)."
         )
-        if uzycia >= MAX_WERYFIKACJI_NA_SESJE:
-            st.warning("Wykorzystano limit weryfikacji AI w tej sesji.")
+
+        try:
+            sprawdz_limit_wejscia(payload)
+        except BladWeryfikacjiAI as exc:
+            st.warning(str(exc))
+            return
+
+        if pozostalo <= 0:
+            st.warning("Wykorzystano dzienny limit prób weryfikacji AI.")
             return
 
         if st.button("Zweryfikuj wynik przez AI", key="btn_ai_weryfikuj"):
             with st.spinner("AI weryfikuje wynik…"):
                 try:
-                    rezultat = weryfikuj_przez_ai(payload, api_key, model=model)
+                    rezultat = przeprowadz_weryfikacje(payload, api_key, model, licznik)
+                except LicznikNiedostepny:
+                    st.error(
+                        "Licznik prób AI jest niedostępny — weryfikacje AI są wstrzymane. "
+                        "Sprawdź ścieżkę trwałego zapisu (`AI_LIMIT_DB_PATH`)."
+                    )
                 except BladWeryfikacjiAI as exc:
                     st.error(f"Nie udało się zweryfikować przez AI: {exc}")
                 else:
-                    st.session_state["ai_uzycia"] = uzycia + 1
                     cache_ai[klucz] = rezultat
                     _pokaz_ai_wynik(rezultat)
 
 
-def _wyswietl_wynik(dane_wyniku: dict) -> None:
+def _wyswietl_wynik(dane_wyniku: dict, snapshot_biezacy: dict) -> None:
     wynik_cywilny = dane_wyniku["wynik_cywilny"]
     wyniki_karne = dane_wyniku["wyniki_karne"]
     wynik_wykonania = dane_wyniku["wynik_wykonania"]
@@ -482,7 +527,41 @@ def _wyswietl_wynik(dane_wyniku: dict) -> None:
     if not sekcje_ai:
         st.warning("⚠️ Brak wyników do wyświetlenia — uzupełnij wymagane dane w sekcji powyżej.")
     else:
-        _sekcja_ai(dane_wyniku, sekcje_ai)
+        _sekcja_ai(dane_wyniku, sekcje_ai, snapshot_biezacy)
+
+
+# Snapshot bieżącego formularza — porównywany ze snapshotem zapisanym przy
+# przeliczeniu, aby ukryć nieaktualną ocenę AI po zmianie pól.
+snapshot_biezacy = {
+    "typ_sprawy": typ_sprawy,
+    "etapy": {
+        "brak_postepowania": etap_brak,
+        "wyrok_lub_nakaz_cywilny": etap_cywilny,
+        "egzekucja_komornicza": etap_egzekucja,
+        "postepowanie_karne": etap_karny,
+        "zatarcie_skazania": etap_zatarcie,
+    },
+    "data_zawarcia_umowy": _iso(data_zawarcia_umowy),
+    "data_wymagalnosci": _iso(data_wymagalnosci),
+    "data_zdarzenia": _iso(data_zdarzenia),
+    "data_dowiedzenia": _iso(data_dowiedzenia),
+    "czy_przestepstwo": czy_przestepstwo if not jest_klient else None,
+    "czy_umyslne": czy_umyslne if jest_pracownik else None,
+    "wplaty_uznania_dlugu": [d.isoformat() for d in wpłaty],
+    "wplaty_surowy_tekst": wpłaty_input,
+    "data_wyroku_cywilnego": _iso(data_wyroku_cywilnego),
+    "data_klauzuli_wykonalnosci": _iso(data_klauzuli),
+    "data_wszczecia_egzekucji": _iso(data_wszcz_egzekucji),
+    "data_umorzenia_egzekucji": _iso(data_umor_egzekucji),
+    "data_czynu": _iso(data_czynu),
+    "kwalifikacje": list(kwalifikacje),
+    "data_wszczecia_postepowania_karnego": _iso(wszczecie_k),
+    "data_umorzenia_postepowania_karnego": _iso(umorzenie_k),
+    "data_wyroku_karnego": _iso(wyrok_k),
+    "rodzaj_kary_wykonanie": wybor_wykonania,
+    "data_wykonania_kary": _iso(data_wykonania_kary),
+    "kara_dla_zatarcia": wybor_zatarcia,
+}
 
 
 if st.button("Sprawdź sprawę", type="primary", key="btn_sprawdz"):
@@ -546,36 +625,7 @@ if st.button("Sprawdź sprawę", type="primary", key="btn_sprawdz"):
             opcja_zat["auto_podstawa"], opcja_zat["wyjatek_podstawa"],
         )
 
-    dane_wejsciowe = {
-        "typ_sprawy": typ_sprawy,
-        "etapy": {
-            "brak_postepowania": etap_brak,
-            "wyrok_lub_nakaz_cywilny": etap_cywilny,
-            "egzekucja_komornicza": etap_egzekucja,
-            "postepowanie_karne": etap_karny,
-            "zatarcie_skazania": etap_zatarcie,
-        },
-        "data_zawarcia_umowy": _iso(data_zawarcia_umowy),
-        "data_wymagalnosci": _iso(data_wymagalnosci),
-        "data_zdarzenia": _iso(data_zdarzenia),
-        "data_dowiedzenia": _iso(data_dowiedzenia),
-        "czy_przestepstwo": czy_przestepstwo if not jest_klient else None,
-        "czy_umyslne": czy_umyslne if jest_pracownik else None,
-        "wplaty_uznania_dlugu": [d.isoformat() for d in wpłaty],
-        "data_wyroku_cywilnego": _iso(data_wyroku_cywilnego),
-        "data_klauzuli_wykonalnosci": _iso(data_klauzuli),
-        "data_wszczecia_egzekucji": _iso(data_wszcz_egzekucji),
-        "data_umorzenia_egzekucji": _iso(data_umor_egzekucji),
-        "data_czynu": _iso(data_czynu),
-        "kwalifikacje": list(kwalifikacje),
-        "data_wszczecia_postepowania_karnego": _iso(wszczecie_k),
-        "data_umorzenia_postepowania_karnego": _iso(umorzenie_k),
-        "data_wyroku_karnego": _iso(wyrok_k),
-        "rodzaj_kary_wykonanie": wybor_wykonania,
-        "data_wykonania_kary": _iso(data_wykonania_kary),
-        "kara_dla_zatarcia": wybor_zatarcia,
-        "ostrzezenia_walidacji": ostrzezenia,
-    }
+    dane_wejsciowe = {**snapshot_biezacy, "ostrzezenia_walidacji": ostrzezenia}
 
     st.session_state["wynik_analizy"] = {
         "data_oceny": data_oceny,
@@ -588,8 +638,9 @@ if st.button("Sprawdź sprawę", type="primary", key="btn_sprawdz"):
         "wynik_wykonania": wynik_wykonania,
         "wynik_zatarcia": wynik_zatarcia,
         "dane_wejsciowe": dane_wejsciowe,
+        "snapshot_formularza": snapshot_biezacy,
     }
 
 dane_wyniku = st.session_state.get("wynik_analizy")
 if dane_wyniku:
-    _wyswietl_wynik(dane_wyniku)
+    _wyswietl_wynik(dane_wyniku, snapshot_biezacy)

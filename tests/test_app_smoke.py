@@ -70,6 +70,81 @@ def test_analiza_karna_poprawne_dane(app_klient):
     assert len(at.success) > 0 or len(at.info) > 0 or len(at.warning) > 0
 
 
+def _ustaw_klienta(at, data_wymagalnosci):
+    at.radio(key="typ_sprawy").set_value("Klient – umowa pożyczki").run()
+    for klucz in ("etap_cywilny", "etap_egzekucja", "etap_karny", "etap_zatarcie"):
+        at.checkbox(key=klucz).set_value(False).run()
+    at.date_input(key="data_wymagalnosci").set_value(data_wymagalnosci).run()
+
+
+def test_zmiana_formularza_ukrywa_poprzednia_ocena_ai(app_klient):
+    at = app_klient
+    _ustaw_klienta(at, date(2024, 3, 3))
+    at.button(key="btn_sprawdz").click().run()
+    assert not at.exception
+
+    # Zmiana pola po przeliczeniu unieważnia ocenę AI.
+    at.date_input(key="data_wymagalnosci").set_value(date(2024, 4, 4)).run()
+    assert not at.exception
+    assert any(
+        "Dane się zmieniły. Kliknij ponownie «Sprawdź sprawę»" in m.value for m in at.warning
+    )
+    assert not any(b.key == "btn_ai_weryfikuj" for b in at.button)
+
+
+def test_weryfikacja_ai_cache_i_globalny_limit(app_klient, tmp_path, monkeypatch):
+    import json as _json
+
+    import ai_weryfikacja
+
+    at = app_klient
+    db_path = (tmp_path / "limit.db").as_posix()
+    backup = SECRETS.read_text(encoding="utf-8") if SECRETS.exists() else ""
+    SECRETS.write_text(
+        f'HASLO_DO_APLIKACJI = "{HASLO_TESTOWE}"\n'
+        'OPENROUTER_API_KEY = "sk-test"\n'
+        f'AI_LIMIT_DB_PATH = "{db_path}"\n',
+        encoding="utf-8",
+    )
+
+    tresc = _json.dumps(
+        {"ocena": "zgodny", "podsumowanie": "Wynik poprawny.", "watpliwosci": [], "braki_danych": []}
+    )
+    wywolania = {"n": 0}
+
+    class _FakeResponse:
+        status_code = 200
+        text = ""
+
+        def json(self):
+            return {
+                "model": "test/model",
+                "choices": [{"finish_reason": "stop", "message": {"content": tresc}}],
+                "usage": {"prompt_tokens": 5, "completion_tokens": 5, "total_tokens": 10, "cost": 0.0001},
+            }
+
+    def fake_post(*args, **kwargs):
+        wywolania["n"] += 1
+        return _FakeResponse()
+
+    monkeypatch.setattr(ai_weryfikacja.requests, "post", fake_post)
+    try:
+        _ustaw_klienta(at, date(2024, 5, 5))
+        at.button(key="btn_sprawdz").click().run()
+        at.button(key="btn_ai_weryfikuj").click().run()
+        assert not at.exception
+        assert wywolania["n"] == 1
+        assert any("AI — zgodny" in m.value for m in at.success)
+
+        # Ponowne przeliczenie tych samych danych korzysta z cache — bez kolejnego wywołania.
+        at.button(key="btn_sprawdz").click().run()
+        assert not at.exception
+        assert wywolania["n"] == 1
+        assert any("pamięci sesji" in m.value for m in at.caption)
+    finally:
+        SECRETS.write_text(backup or f'HASLO_DO_APLIKACJI = "{HASLO_TESTOWE}"\n', encoding="utf-8")
+
+
 def test_sekcja_ai_niedostepna_bez_klucza(app_klient):
     at = app_klient
     at.radio(key="typ_sprawy").set_value("Klient – umowa pożyczki").run()

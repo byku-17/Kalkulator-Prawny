@@ -167,6 +167,7 @@ HASLO_DO_APLIKACJI = "silne_haslo_dostepu"
 # Opcjonalnie — weryfikacja AI (OpenRouter)
 OPENROUTER_API_KEY = "sk-or-v1-..."
 # OPENROUTER_MODEL = "deepseek/deepseek-v4.1-flash"  # opcjonalne nadpisanie modelu
+# AI_LIMIT_DB_PATH = "/data/ai_limit.db"  # trwały plik licznika prób (domyślnie ai_limit.db)
 ```
 
 Dla wdrożenia na Streamlit Cloud sekret ustawia się w panelu aplikacji
@@ -179,16 +180,57 @@ Dla wdrożenia na Streamlit Cloud sekret ustawia się w panelu aplikacji
 - Wysyłane są wyłącznie dane ustrukturyzowane: daty, zaznaczone etapy, kwalifikacje
   i wynik algorytmu (statusy, terminy, podstawy prawne, założenia, ostrzeżenia) —
   bez danych osobowych.
+- **Powiązanie z formularzem:** ocena AI jest powiązana ze snapshotem formularza
+  z momentu kliknięcia „Sprawdź sprawę”. Po zmianie dowolnego pola wpływającego na
+  analizę poprzednia ocena znika, wywołanie API jest zablokowane i wyświetla się
+  komunikat „Dane się zmieniły. Kliknij ponownie «Sprawdź sprawę»”. Cache działa
+  nadal dla tego samego wyniku i modelu.
+- **Walidacja odpowiedzi:** pokazywany (i zapisywany w cache) jest wyłącznie
+  kompletny JSON z obsługiwaną oceną, niepustym podsumowaniem oraz listami
+  `watpliwosci` i `braki_danych` o poprawnej strukturze. Pusta lub ucięta
+  odpowiedź, błąd API (także przy HTTP 200) oraz `finish_reason` równy `length`
+  albo `error` dają czytelny komunikat i pozwalają na ponowienie w ramach limitu —
+  taka odpowiedź nigdy nie dostaje zielonej oceny ani nie trafia do cache.
 - **Koszt i limity:**
-  - w panelu OpenRouter (klucze API) ustaw twardy limit miesięczny **1 USD** na kluczu,
-  - w aplikacji: maks. **3 weryfikacje na sesję** (`MAX_WERYFIKACJI_NA_SESJE`),
+  - globalny limit **10 prób API na dobę** (strefa Europe/Warsaw), niezależnie od
+    sesji — próba jest rezerwowana atomowo **przed** wywołaniem API, więc zużywają
+    ją też błędy sieci lub modelu; odczyt z cache i odrzucenie za dużego wejścia
+    próby nie zużywają. Licznik jest zapisywany w SQLite
+    (`ai_limity.py`, ścieżka konfigurowalna przez `AI_LIMIT_DB_PATH`),
+  - limit wejścia: szacowane **4000 tokenów** łącznie z promptem systemowym
+    (szacunek bez tokenizatora modelu: 1 token ≈ maks. 3 znaki — konserwatywnie
+    dla polskiego tekstu i JSON-a). Zbyt duże wejście jest odrzucane przed
+    wywołaniem, bez obcinania danych sprawy,
+  - routing dostawcy: `provider.max_price` = 0,20 USD / 1M tokenów wejścia
+    i 0,80 USD / 1M tokenów wyjścia,
   - odpowiedź modelu jest ograniczona do `max_tokens = 2500`, a rozumowanie jest
-    wyłączone (`reasoning.effort = "none"`), żeby model nie zużył całego limitu na
-    myślenie; obowiązuje też zwięzły schemat (podsumowanie ≤ 2 zdania, maks. 3
-    wątpliwości z artykułem, maks. 3 braki danych),
-  - wynik dla tych samych danych jest cache'owany w sesji (ponowne sprawdzenie nie generuje kosztu),
-  - domyślny model: `deepseek/deepseek-v4.1-flash` (tani model z rozumowaniem; ok. 0,0003–0,001 USD
-    za typową weryfikację). Można go zmienić sekretem `OPENROUTER_MODEL`.
+    wyłączone (`reasoning.effort = "none"`); obowiązuje też zwięzły schemat
+    (podsumowanie ≤ 2 zdania, maks. 3 wątpliwości z artykułem, maks. 3 braki danych),
+  - wynik dla tych samych danych i modelu jest cache'owany w sesji (ponowne
+    sprawdzenie nie generuje kosztu),
+  - w interfejsie widać liczbę pozostałych prób na dziś oraz — gdy OpenRouter
+    zwróci koszt — koszt wywołania (`usage.cost`); metadane użycia (model, tokeny,
+    koszt, status) są zapisywane w tabeli diagnostyki **bez treści spraw i klucza API**,
+  - domyślny model: `deepseek/deepseek-v4.1-flash` (ok. 0,0003–0,001 USD za typową
+    weryfikację). Można go zmienić sekretem `OPENROUTER_MODEL`.
+- **Trwały zapis licznika (wymaganie hostingu):** przy jednej instancji aplikacji
+  plik SQLite musi leżeć na **trwałym dysku** (persistent volume / dysk, który
+  przetrwa restart i redeploy), a jego ścieżkę należy ustawić w sekrecie
+  `AI_LIMIT_DB_PATH` (np. `/data/ai_limit.db`). Na Streamlit Cloud dysk jest
+  efemeryczny — licznik może się resetować przy restarcie aplikacji; dla ścisłego
+  limitu 10/dobę hosting musi zapewniać trwały katalog zapisu albo współdzieloną
+  bazę (PostgreSQL/Redis) dla wielu instancji — SQLite obsługuje jedną instancję.
+  Gdy licznik jest niedostępny (brak zapisu), sekcja pokazuje komunikat
+  i wstrzymuje wywołania AI.
+- **Limit 1 USD miesięcznie na dedykowanym kluczu OpenRouter:**
+  1. w OpenRouter utwórz **dedykowany** klucz API tylko dla tej aplikacji
+     (Workspaces → Default → Keys → Create API Key),
+  2. ustaw na nim **Credit limit = 1 USD** oraz reset limitu na **Monthly** —
+     po przekroczeniu klucz przestaje działać, więc koszt jest ściśle ograniczony,
+  3. wklej klucz jako `OPENROUTER_API_KEY` w sekretach aplikacji (nigdy w repo),
+  4. rzeczywisty koszt sprawdzisz w panelu OpenRouter na stronie klucza
+     (Usage / Activity) oraz w `usage.cost` każdej odpowiedzi; saldo i zużycie
+     klucza pokazuje też `GET https://openrouter.ai/api/v1/key`.
 - **Zachowanie przy braku klucza:** sekcja pokazuje komunikat o braku `OPENROUTER_API_KEY`
   i nie wysyła żadnych zapytań.
 - **Zastrzeżenie:** AI może się mylić — jej odpowiedź jest pomocnicza, nie zmienia wyniku
@@ -214,9 +256,10 @@ Zakres testów:
 | `tests/test_deliktowa.py` | szkody / odpowiedzialność pracownicza | 22 |
 | `tests/test_validacja.py` | walidacja danych wejściowych | 22 |
 | `tests/test_podstawy.py` | spójność podstaw prawnych (stałe) | 5 |
-| `tests/test_app_smoke.py` | dymny test interfejsu (AppTest) | 4 |
-| `tests/test_ai_weryfikacja.py` | moduł weryfikacji AI (mock OpenRouter) | 13 |
-| **Razem** | | **110** |
+| `tests/test_app_smoke.py` | dymny test interfejsu (AppTest) | 6 |
+| `tests/test_ai_weryfikacja.py` | moduł weryfikacji AI (mock OpenRouter) | 29 |
+| `tests/test_ai_limity.py` | globalny licznik prób AI (SQLite) | 6 |
+| **Razem** | | **134** |
 
 Lint kodu (Ruff):
 
@@ -233,6 +276,7 @@ ruff check .
 ├── obliczenia.py                   # Logika obliczeniowa (bez zależności od UI)
 ├── walidacja.py                    # Walidacja danych wejściowych
 ├── ai_weryfikacja.py               # Weryfikacja wyniku przez AI (OpenRouter)
+├── ai_limity.py                    # Globalny licznik prób AI (SQLite, 10/dobę)
 ├── requirements.txt                # Zależności runtime (przypięte wersje)
 ├── requirements-dev.txt            # Zależności deweloperskie (pytest, ruff)
 ├── pytest.ini                      # Konfiguracja pytest
@@ -249,17 +293,20 @@ ruff check .
     ├── test_validacja.py
     ├── test_podstawy.py
     ├── test_ai_weryfikacja.py
+    ├── test_ai_limity.py
     └── test_app_smoke.py
 ```
 
-Architektura rozdziela cztery warstwy:
+Architektura rozdziela pięć warstw:
 
 1. **`obliczenia.py`** – czysta logika, `date_oceny` przekazywana jako parametr
    (testowalna bez Streamlit).
 2. **`walidacja.py`** – sprawdzanie spójności danych.
 3. **`app.py`** – wyłącznie interfejs i prezentacja.
 4. **`ai_weryfikacja.py`** – opcjonalna weryfikacja AI (serializacja, prompt,
-   klient OpenRouter, parsowanie odpowiedzi) — niezależna od UI i algorytmu.
+   klient OpenRouter, ścisła walidacja odpowiedzi) — niezależna od UI i algorytmu.
+5. **`ai_limity.py`** – globalny, atomowy licznik prób AI (10/dobę, Europe/Warsaw,
+   SQLite) oraz diagnostyka metadanych użycia.
 
 ---
 
@@ -300,6 +347,7 @@ Architektura rozdziela cztery warstwy:
 | 24 | Data klauzuli wykonalności jako start art. 125 k.c. | `20b75be` |
 | 25 | Porządki: usunięcie art. 442¹ § 3 (poza zakresem) + README | `—` |
 | 27 | Weryfikacja AI wyniku (OpenRouter, na żądanie, limity + cache) | `—` |
+| 27b | Poprawki weryfikacji AI: ścisła walidacja, snapshot formularza, globalny limit 10/dobę (SQLite), limit wejścia 4000, `provider.max_price` | `—` |
 
 > Rejestr zweryfikowanych przepisów: [`docs/przepisy.md`](docs/przepisy.md).
 

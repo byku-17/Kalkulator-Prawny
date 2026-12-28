@@ -15,11 +15,12 @@ from __future__ import annotations
 
 import hashlib
 import json
-import re
 from datetime import date, datetime
 from typing import Any
 
 import requests
+
+from ai_limity import LicznikNiedostepny, LicznikProbAI  # noqa: F401 - typy anotacji
 
 OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 OPENROUTER_HTTP_REFERER = "https://kalkulator-prawny.streamlit.app/"
@@ -31,16 +32,29 @@ DEFAULT_MODEL = "deepseek/deepseek-v4.1-flash"
 MAX_TOKENS = 2500
 REASONING_EFFORT = "none"
 REQUEST_TIMEOUT = 60
-MAX_WERYFIKACJI_NA_SESJE = 3
+# Globalny limit prób API (dobowy, Europe/Warsaw) — patrz ai_limity.py.
 MAX_DLUGOSC_POZYCJI = 240
 MAX_DLUGOSC_PODSUMOWANIA = 300
 MAX_POZYCJI_LISTY = 3
+
+# Limit całego wejścia (prompt systemowy + dane sprawy). Szacunek bez
+# tokenizatora modelu: 1 token ≈ maks. 3 znaki (konserwatywnie dla polskiego
+# tekstu i JSON-a), więc dłuższy tekst jest odrzucany przed wywołaniem API.
+MAX_WEJSCIE_TOKENOW = 4000
+ZNAKI_NA_TOKEN = 3
+
+# Provider routing OpenRouter: zaakceptuj wyłącznie tańsze endpointy.
+MAX_PRICE_PROMPT_USD_1M = 0.20
+MAX_PRICE_COMPLETION_USD_1M = 0.80
 
 OCENA_ZGODNY = "zgodny"
 OCENA_DO_WERYFIKACJI = "do_weryfikacji"
 OCENA_ROZBIEZNOSC = "rozbieznosc"
 OCENA_BRAK_DANYCH = "brak_danych"
-OCENA_NIEZNANA = "nieznana"
+# OCENA_NIEZNANA celowo nie istnieje jako akceptowalny wynik — odpowiedź
+# spoza obsługiwanych ocen jest odrzucana przed pokazaniem i cache.
+
+_OBSLUGIWANE_OCENY = {OCENA_ZGODNY, OCENA_DO_WERYFIKACJI, OCENA_ROZBIEZNOSC, OCENA_BRAK_DANYCH}
 
 _ALIASY_OCEN = {
     "zgodny": OCENA_ZGODNY,
@@ -197,26 +211,35 @@ def zbuduj_messages(payload: dict[str, Any]) -> list[dict[str, str]]:
     ]
 
 
-def _lista_tekstow(wartosc: Any) -> list[str]:
-    if isinstance(wartosc, str):
-        wartosc = [wartosc]
-    if not isinstance(wartosc, list):
-        return []
-    wynik: list[str] = []
-    for pozycja in wartosc[:MAX_POZYCJI_LISTY]:
-        if isinstance(pozycja, dict):
-            tekst = "; ".join(
-                f"{k}: {_tekst(v)}" for k, v in pozycja.items() if _tekst(v)
-            )
-        else:
-            tekst = _tekst(pozycja)
-        if tekst:
-            wynik.append(tekst[:MAX_DLUGOSC_POZYCJI])
-    return wynik
+def szacuj_tokeny_wejscia(payload: dict[str, Any]) -> int:
+    """Konserwatywny szacunek tokenów wejścia (prompt systemowy + dane).
+
+    Bez tokenizatora modelu przyjmujemy 1 token na maks. 3 znaki i zaokrąglamy
+    w górę per wiadomość — przeszacowujemy, więc limit 4000 jest bezpieczny.
+    """
+    suma = 0
+    for wiadomosc in zbuduj_messages(payload):
+        znaki = sum(len(_tekst(czesci)) for czesci in [wiadomosc.get("content", "")])
+        suma += (znaki + ZNAKI_NA_TOKEN - 1) // ZNAKI_NA_TOKEN
+    return suma
+
+
+def sprawdz_limit_wejscia(payload: dict[str, Any]) -> int:
+    """Rzuca BladWeryfikacjiAI, gdy szacowane wejście przekracza limit."""
+    szacunek = szacuj_tokeny_wejscia(payload)
+    if szacunek > MAX_WEJSCIE_TOKENOW:
+        raise BladWeryfikacjiAI(
+            f"Dane do weryfikacji są zbyt duże (szacowane {szacunek} tokenów, "
+            f"limit {MAX_WEJSCIE_TOKENOW}). Wynik algorytmu pozostaje bez weryfikacji AI."
+        )
+    return szacunek
 
 
 def _normalizuj_ocene(wartosc: Any) -> str:
-    klucz = _tekst(wartosc).lower()
+    """Mapuje aliasy modelu na obsługiwane oceny; nieznana ocena -> ""."""
+    if not isinstance(wartosc, str):
+        return ""
+    klucz = wartosc.strip().lower()
     if klucz in _ALIASY_OCEN:
         return _ALIASY_OCEN[klucz]
     if klucz.startswith("zgodn") or klucz.startswith("poprawn"):
@@ -227,48 +250,76 @@ def _normalizuj_ocene(wartosc: Any) -> str:
         return OCENA_BRAK_DANYCH
     if "weryfik" in klucz or "wątpliw" in klucz or "watpliw" in klucz:
         return OCENA_DO_WERYFIKACJI
-    return OCENA_NIEZNANA
+    return ""
 
 
-def _normalizuj_watpliwosci(wartosc: Any) -> list[dict[str, str]]:
-    if not isinstance(wartosc, list):
-        return []
-    wynik: list[dict[str, str]] = []
-    for pozycja in wartosc[:MAX_POZYCJI_LISTY]:
-        if isinstance(pozycja, dict):
-            artykul = _przytnij(
-                pozycja.get("artykul") or pozycja.get("artykuł") or pozycja.get("przepis"), 80
-            )
-            problem = _przytnij(
-                pozycja.get("problem") or pozycja.get("opis") or pozycja.get("tresc"), MAX_DLUGOSC_POZYCJI
-            )
-            if artykul or problem:
-                wynik.append({"artykul": artykul, "problem": problem})
-        else:
-            tekst = _przytnij(pozycja, MAX_DLUGOSC_POZYCJI)
-            if tekst:
-                wynik.append({"artykul": "", "problem": tekst})
-    return wynik
+def _bledna_struktura(szczegol: str) -> BladWeryfikacjiAI:
+    return BladWeryfikacjiAI(
+        f"Model zwrócił odpowiedź o nieprawidłowej strukturze ({szczegol}). "
+        "Weryfikacja została odrzucona — spróbuj ponownie."
+    )
 
 
-def normalizuj_odpowiedz(dane: dict[str, Any]) -> dict[str, Any]:
-    """Sprowadza odpowiedź modelu do bezpiecznego, przewidywalnego kształtu."""
-    podsumowanie = _przytnij(dane.get("podsumowanie"), MAX_DLUGOSC_PODSUMOWANIA)
-    watpliwosci = _normalizuj_watpliwosci(dane.get("watpliwosci"))
-    if not watpliwosci and dane.get("rozbieznosci"):
-        watpliwosci = _normalizuj_watpliwosci(dane.get("rozbieznosci"))
-    braki = _lista_tekstow(dane.get("braki_danych"))
-    if not braki and dane.get("braki_i_ryzyka"):
-        braki = _lista_tekstow(dane.get("braki_i_ryzyka"))
+def zwaliduj_i_znormalizuj_odpowiedz(dane: Any) -> dict[str, Any]:
+    """Ścisła walidacja kompletnego JSON-a modelu.
+
+    Wymaga: dict z obsługiwana oceną, niepustym podsumowaniem oraz listami
+    `watpliwosci` (dict z niepustymi `artykul`/`problem`) i `braki_danych`
+    (niepuste stringi). Każde naruszenie odrzuca odpowiedź wyjątkiem.
+    """
+    if not isinstance(dane, dict):
+        raise _bledna_struktura("oczekiwano obiektu JSON")
+    for pole in ("ocena", "podsumowanie", "watpliwosci", "braki_danych"):
+        if pole not in dane:
+            raise _bledna_struktura(f"brak pola {pole}")
+
+    ocena = _normalizuj_ocene(dane.get("ocena"))
+    if ocena not in _OBSLUGIWANE_OCENY:
+        raise _bledna_struktura(f"nieobsługiwana ocena: {dane.get('ocena')!r}")
+
+    podsumowanie_raw = dane.get("podsumowanie")
+    if not isinstance(podsumowanie_raw, str) or not podsumowanie_raw.strip():
+        raise _bledna_struktura("puste podsumowanie")
+    podsumowanie = _przytnij(podsumowanie_raw, MAX_DLUGOSC_PODSUMOWANIA)
+
+    watpliwosci_raw = dane.get("watpliwosci")
+    if not isinstance(watpliwosci_raw, list):
+        raise _bledna_struktura("watpliwosci nie jest listą")
+    watpliwosci: list[dict[str, str]] = []
+    for pozycja in watpliwosci_raw[:MAX_POZYCJI_LISTY]:
+        if not isinstance(pozycja, dict):
+            raise _bledna_struktura("element watpliwosci nie jest obiektem")
+        artykul = pozycja.get("artykul")
+        problem = pozycja.get("problem")
+        if not isinstance(artykul, str) or not artykul.strip():
+            raise _bledna_struktura("watpliwosc bez artykulu")
+        if not isinstance(problem, str) or not problem.strip():
+            raise _bledna_struktura("watpliwosc bez problemu")
+        watpliwosci.append(
+            {
+                "artykul": _przytnij(artykul, 80),
+                "problem": _przytnij(problem, MAX_DLUGOSC_POZYCJI),
+            }
+        )
+
+    braki_raw = dane.get("braki_danych")
+    if not isinstance(braki_raw, list):
+        raise _bledna_struktura("braki_danych nie jest listą")
+    braki: list[str] = []
+    for pozycja in braki_raw[:MAX_POZYCJI_LISTY]:
+        if not isinstance(pozycja, str) or not pozycja.strip():
+            raise _bledna_struktura("element braki_danych nie jest niepustym tekstem")
+        braki.append(_przytnij(pozycja, MAX_DLUGOSC_POZYCJI))
+
     return {
-        "ocena": _normalizuj_ocene(dane.get("ocena")),
+        "ocena": ocena,
         "podsumowanie": podsumowanie,
         "watpliwosci": watpliwosci,
         "braki_danych": braki,
     }
 
 
-def _wyciagnij_json(tekst: str) -> dict[str, Any] | None:
+def _odblokuj_json(tekst: str) -> str:
     oczyszczony = tekst.strip()
     if oczyszczony.startswith("```"):
         linie = oczyszczony.splitlines()
@@ -277,88 +328,41 @@ def _wyciagnij_json(tekst: str) -> dict[str, Any] | None:
         if linie and linie[-1].strip().startswith("```"):
             linie = linie[:-1]
         oczyszczony = "\n".join(linie).strip()
-    for kandydat in (oczyszczony,):
-        try:
-            dane = json.loads(kandydat)
-        except (ValueError, TypeError):
-            continue
-        if isinstance(dane, dict):
-            return dane
-    poczatek = oczyszczony.find("{")
-    koniec = oczyszczony.rfind("}")
-    if poczatek != -1 and koniec > poczatek:
-        try:
-            dane = json.loads(oczyszczony[poczatek : koniec + 1])
-        except (ValueError, TypeError):
-            return None
-        if isinstance(dane, dict):
-            return dane
-    return None
-
-
-def _odkoduj_json_string(fragment: str) -> str:
-    try:
-        wartosc = json.loads('"' + fragment + '"')
-        return wartosc if isinstance(wartosc, str) else fragment
-    except (ValueError, TypeError):
-        return fragment
-
-
-def _odzyskaj_z_uszkodzonego_json(tekst: str) -> dict[str, Any] | None:
-    """Odzyskuje kluczowe pola, gdy JSON jest ucięty (np. limit tokenów)."""
-    ocena = re.search(r'"ocena"\s*:\s*"((?:[^"\\]|\\.)*)"', tekst)
-    podsumowanie = re.search(r'"podsumowanie"\s*:\s*"((?:[^"\\]|\\.)*)"', tekst)
-    if not ocena and not podsumowanie:
-        return None
-    dane: dict[str, Any] = {}
-    if ocena:
-        dane["ocena"] = _odkoduj_json_string(ocena.group(1))
-    if podsumowanie:
-        dane["podsumowanie"] = _odkoduj_json_string(podsumowanie.group(1))
-
-    watpliwosci = []
-    for dopasowanie in re.finditer(
-        r'\{\s*"artykul"\s*:\s*"((?:[^"\\]|\\.)*)"\s*,\s*"problem"\s*:\s*"((?:[^"\\]|\\.)*)"\s*\}',
-        tekst,
-    ):
-        watpliwosci.append(
-            {
-                "artykul": _odkoduj_json_string(dopasowanie.group(1)),
-                "problem": _odkoduj_json_string(dopasowanie.group(2)),
-            }
-        )
-    if watpliwosci:
-        dane["watpliwosci"] = watpliwosci
-
-    indeks_brakow = tekst.find('"braki_danych"')
-    if indeks_brakow != -1:
-        ogon = tekst[indeks_brakow:]
-        dwukropek = ogon.find(":")
-        if dwukropek != -1:
-            ogon = ogon[dwukropek + 1 :]
-            braki = [
-                _odkoduj_json_string(m.group(1))
-                for m in re.finditer(r'"((?:[^"\\]|\\.)*)"', ogon)
-            ]
-            if braki:
-                dane["braki_danych"] = braki
-    return dane
+    return oczyszczony
 
 
 def parsuj_odpowiedz(tresc: str) -> dict[str, Any]:
-    """Parsuje odpowiedź modelu; dla uciętego JSON odzyskuje dostępne pola."""
+    """Parsuje i ściśle waliduje odpowiedź modelu.
+
+    Akceptuje wyłącznie kompletny JSON (opcjonalnie w bloku markdown).
+    Pusta, ucięta lub niepoprawna odpowiedź rzuca BladWeryfikacjiAI.
+    """
     surowa = _tekst(tresc)
-    dane = _wyciagnij_json(surowa) if surowa else None
-    if dane is None and surowa:
-        dane = _odzyskaj_z_uszkodzonego_json(surowa)
+    if not surowa:
+        raise BladWeryfikacjiAI(
+            "Model zwrócił pustą odpowiedź. Weryfikacja została odrzucona — spróbuj ponownie."
+        )
+    oczyszczony = _odblokuj_json(surowa)
+    kandydaci = [oczyszczony]
+    poczatek = oczyszczony.find("{")
+    koniec = oczyszczony.rfind("}")
+    if poczatek != -1 and koniec > poczatek and oczyszczony[poczatek : koniec + 1] != oczyszczony:
+        kandydaci.append(oczyszczony[poczatek : koniec + 1])
+    dane = None
+    for kandydat in kandydaci:
+        try:
+            wynik = json.loads(kandydat)
+        except (ValueError, TypeError):
+            continue
+        if isinstance(wynik, dict):
+            dane = wynik
+            break
     if dane is None:
-        return {
-            "ocena": OCENA_NIEZNANA,
-            "podsumowanie": _przytnij(surowa, 400) or "Brak odpowiedzi modelu.",
-            "watpliwosci": [],
-            "braki_danych": [],
-        }
-    return normalizuj_odpowiedz(dane)
+        raise BladWeryfikacjiAI(
+            "Model zwrócił niepełną odpowiedź (ucięty lub nieprawidłowy JSON). "
+            "Weryfikacja została odrzucona — spróbuj ponownie."
+        )
+    return zwaliduj_i_znormalizuj_odpowiedz(dane)
 
 
 def weryfikuj_przez_ai(
@@ -377,6 +381,8 @@ def weryfikuj_przez_ai(
     if not klucz:
         raise BladWeryfikacjiAI("Brak klucza API OpenRouter.")
 
+    sprawdz_limit_wejscia(payload)
+
     wybrany_model = _tekst(model) or DEFAULT_MODEL
     naglowki = {
         "Authorization": f"Bearer {klucz}",
@@ -394,6 +400,12 @@ def weryfikuj_przez_ai(
         # odpowiada bezpośrednio w JSON), więc limit wystarcza na zwięzłą odpowiedź.
         "reasoning": {"effort": REASONING_EFFORT},
         "response_format": {"type": "json_object"},
+        "provider": {
+            "max_price": {
+                "prompt": MAX_PRICE_PROMPT_USD_1M,
+                "completion": MAX_PRICE_COMPLETION_USD_1M,
+            }
+        },
     }
     try:
         odpowiedz = requests.post(OPENROUTER_URL, headers=naglowki, json=cialo, timeout=timeout)
@@ -409,28 +421,92 @@ def weryfikuj_przez_ai(
 
     try:
         dane = odpowiedz.json()
-        wybor = dane["choices"][0]
-        if not isinstance(wybor, dict):
-            raise TypeError("choice nie jest obiektem")
-        komunikat = wybor.get("message") or {}
-        tresc = komunikat.get("content")
-    except (ValueError, KeyError, IndexError, TypeError) as exc:
+    except ValueError as exc:
         raise BladWeryfikacjiAI("Nieprawidłowa struktura odpowiedzi OpenRouter.") from exc
+    if not isinstance(dane, dict):
+        raise BladWeryfikacjiAI("Nieprawidłowa struktura odpowiedzi OpenRouter.")
 
+    # OpenRouter może zwrócić błąd API także przy HTTP 200 (pole error).
+    blad_glowny = dane.get("error")
+    if blad_glowny:
+        opis = blad_glowny.get("message") if isinstance(blad_glowny, dict) else blad_glowny
+        raise BladWeryfikacjiAI(f"OpenRouter zgłosił błąd: {_tekst(opis) or 'nieznany błąd'}")
+
+    try:
+        wybor = dane["choices"][0]
+    except (KeyError, IndexError, TypeError) as exc:
+        raise BladWeryfikacjiAI("Nieprawidłowa struktura odpowiedzi OpenRouter.") from exc
+    if not isinstance(wybor, dict):
+        raise BladWeryfikacjiAI("Nieprawidłowa struktura odpowiedzi OpenRouter.")
+
+    blad_wyboru = wybor.get("error")
+    if blad_wyboru:
+        opis = blad_wyboru.get("message") if isinstance(blad_wyboru, dict) else blad_wyboru
+        raise BladWeryfikacjiAI(f"Model zgłosił błąd: {_tekst(opis) or 'nieznany błąd'}")
+
+    finish_reason = wybor.get("finish_reason")
+    if finish_reason == "length":
+        raise BladWeryfikacjiAI(
+            "Odpowiedź modelu została ucięta (limit tokenów). "
+            "Weryfikacja została odrzucona — spróbuj ponownie."
+        )
+    if finish_reason == "error":
+        raise BladWeryfikacjiAI(
+            "Model zgłosił błąd podczas generowania odpowiedzi. "
+            "Weryfikacja została odrzucona — spróbuj ponownie."
+        )
+    if finish_reason not in (None, "stop"):
+        raise BladWeryfikacjiAI(
+            "Model zwrócił niepełną odpowiedź. Weryfikacja została odrzucona — spróbuj ponownie."
+        )
+
+    komunikat = wybor.get("message") or {}
+    if not isinstance(komunikat, dict):
+        raise BladWeryfikacjiAI("Nieprawidłowa struktura odpowiedzi OpenRouter.")
+    tresc = komunikat.get("content")
     if isinstance(tresc, list):
         tresc = "\n".join(
             _tekst(p.get("text")) if isinstance(p, dict) else _tekst(p) for p in tresc
         )
     tresc = tresc if isinstance(tresc, str) else _tekst(tresc)
 
-    if not tresc.strip() and wybor.get("finish_reason") == "length":
-        raise BladWeryfikacjiAI(
-            "Model wyczerpał limit tokenów na rozumowanie i nie zwrócił odpowiedzi. "
-            "Spróbuj ponownie."
-        )
-
     return {
         "wynik": parsuj_odpowiedz(tresc),
         "model": _tekst(dane.get("model")) or wybrany_model,
         "usage": dane.get("usage") if isinstance(dane.get("usage"), dict) else {},
     }
+
+
+def przeprowadz_weryfikacje(
+    payload: dict[str, Any],
+    api_key: str,
+    model: str | None,
+    licznik: LicznikProbAI,
+) -> dict[str, Any]:
+    """Rezerwuje próbę w globalnym liczniku i wykonuje weryfikację AI.
+
+    Kolejność: odrzucenie za dużego wejścia (bez próby) -> atomowa rezerwacja
+    -> wywołanie API -> diagnostyka metadanych (bez treści i klucza).
+    Próba jest zużywana także przy błędzie sieci lub modelu.
+    """
+    sprawdz_limit_wejscia(payload)
+    zarezerwowano, pozostalo = licznik.zarezerwuj()
+    if not zarezerwowano:
+        raise BladWeryfikacjiAI(
+            "Wykorzystano dzienny limit prób weryfikacji AI (10 prób dziennie, Europe/Warsaw)."
+        )
+    wybrany_model = _tekst(model) or DEFAULT_MODEL
+    try:
+        rezultat = weryfikuj_przez_ai(payload, api_key, model=wybrany_model)
+    except BladWeryfikacjiAI:
+        try:
+            licznik.zapisz_diagnostyke(wybrany_model, "blad")
+        except LicznikNiedostepny:
+            pass
+        raise
+    try:
+        licznik.zapisz_diagnostyke(wybrany_model, "ok", rezultat.get("usage") or {})
+    except LicznikNiedostepny:
+        pass
+    rezultat["pozostalo_prob"] = pozostalo
+    return rezultat
